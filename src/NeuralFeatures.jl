@@ -1,0 +1,73 @@
+"""
+    NeuralFeatures
+
+Pure Julia deep-learning feature extraction and image matching (`Julia >= 1.13`).
+"""
+module NeuralFeatures
+
+using Artifacts: Artifacts
+using LazyArtifacts: LazyArtifacts
+using LinearAlgebra: LinearAlgebra
+using Mmap: Mmap
+using SHA: SHA
+using Base.ScopedValues: ScopedValue
+
+export prepare, extract, match_features, match_images
+
+public AbstractModelSpec,
+    AbstractExtractorSpec,
+    AbstractFeatureMatcherSpec,
+    AbstractImageMatcherSpec,
+    XFeat,
+    XFeatStar,
+    ALIKED,
+    SuperPoint,
+    LightGlue,
+    LoFTR,
+    EfficientLoFTR,
+    TinyRoMa,
+    RoMa,
+    MutualNearestNeighbors,
+    FeaturePipeline,
+    AdaptivePipeline,
+    AbstractBackend,
+    CPU,
+    CUDABackend,
+    AbstractPrecision,
+    FP32,
+    FP16,
+    MixedPrecision,
+    InferenceContext,
+    ImageTensor,
+    DescriptorFamily,
+    XFeatDescriptor,
+    ALIKEDDescriptor,
+    SuperPointDescriptor,
+    Features,
+    SparseMatches,
+    CoordinateMatches,
+    DenseWarp,
+    sample_matches,
+    to_host,
+    PreparedModel,
+    AbstractWorkspace,
+    CPUWorkspace,
+    workspace,
+    extract!,
+    match_features!,
+    match_images!,
+    CheckpointSpec,
+    checkpoints,
+    checkpoint_info,
+    DIAGNOSTICS
+
+include("execution/backends.jl")
+include("execution/precision.jl")
+include("execution/workspace.jl")
+include("api/types.jl")
+include("api/inference.jl")
+include("checkpoints/registry.jl")
+include("checkpoints/resolve.jl")
+include("checkpoints/safetensors.jl")
+
+end

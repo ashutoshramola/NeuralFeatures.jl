@@ -1,0 +1,7 @@
+[deps]
+JET = "c3a54625-cd67-489e-a8e7-0a5a0ff4e31b"
+NeuralFeatures = "59d8da60-a339-4b42-a260-8109a86aaa41"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[sources]
+NeuralFeatures = {path = ".."}

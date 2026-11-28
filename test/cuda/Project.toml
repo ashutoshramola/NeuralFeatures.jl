@@ -1,0 +1,9 @@
+[deps]
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+ImageCore = "a09fc81d-aa75-5fe9-8630-4744c3626534"
+NeuralFeatures = "59d8da60-a339-4b42-a260-8109a86aaa41"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+cuDNN = "02a925ec-e4fe-4b08-9a7e-0d78e3d38ccd"
+
+[sources]
+NeuralFeatures = {path = "../.."}

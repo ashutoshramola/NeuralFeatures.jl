@@ -1,0 +1,11 @@
+Manifest.toml
+**/Manifest.toml
+*.cov
+*.mem
+*.jl.cov
+*.jl.mem
+__pycache__/
+*.pyc
+tools/oracle/.venv/
+.DS_Store
+Thumbs.db

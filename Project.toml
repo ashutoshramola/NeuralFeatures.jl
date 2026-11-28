@@ -1,0 +1,31 @@
+name = "NeuralFeatures"
+uuid = "59d8da60-a339-4b42-a260-8109a86aaa41"
+authors = ["Ashutosh Ramola <ashutosh.ramola@outlook.com>"]
+version = "0.1.0-DEV"
+
+[deps]
+Artifacts = "56f22d72-fd6d-98f1-02f0-08ddc0907c33"
+LazyArtifacts = "4af54fe1-eca0-43a8-85a7-787d91b784e3"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Mmap = "a63ad114-7e13-5084-954f-fe012c677804"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+
+[weakdeps]
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+ImageCore = "a09fc81d-aa75-5fe9-8630-4744c3626534"
+cuDNN = "02a925ec-e4fe-4b08-9a7e-0d78e3d38ccd"
+
+[extensions]
+NeuralFeaturesCUDAExt = ["CUDA", "cuDNN"]
+NeuralFeaturesImageCoreExt = "ImageCore"
+
+[compat]
+Artifacts = "1.11"
+CUDA = "6.5"
+ImageCore = "0.10.5"
+LazyArtifacts = "1.11"
+LinearAlgebra = "1.13"
+Mmap = "1.11"
+SHA = "1"
+cuDNN = "6.5"
+julia = "1.13"

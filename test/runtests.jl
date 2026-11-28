@@ -1,0 +1,28 @@
+using Aqua
+using ImageCore
+using Random
+using Test
+using NeuralFeatures
+
+@testset "NeuralFeatures.jl" begin
+    @testset "Aqua.jl" begin
+        Aqua.test_all(NeuralFeatures)
+    end
+
+    @testset "Public Docstrings" begin
+        for sym in names(NeuralFeatures; all = false, imported = false)
+            @test Base.Docs.hasdoc(NeuralFeatures, sym)
+        end
+        if isdefined(Base, :ispublic)
+            for sym in names(NeuralFeatures; all = true, imported = false)
+                if Base.ispublic(NeuralFeatures, sym)
+                    @test Base.Docs.hasdoc(NeuralFeatures, sym)
+                end
+            end
+        end
+    end
+
+    include("api.jl")
+    include("workspace.jl")
+    include("safetensors.jl")
+end
