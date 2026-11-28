@@ -324,3 +324,40 @@ function cuda_mnn_striped(desc_a::CUDA.CuMatrix{Float32}, desc_b::CUDA.CuMatrix{
     CUDA.@cuda threads=threads blocks=blocks _cuda_mnn_scatter_kernel!(idx_a, idx_b, scores, mask, offsets, max_a, argmax_a)
     return idx_a, idx_b, scores
 end
+
+function _cuda_gather_coords_kernel!(pts_a, pts_b, kpts_a, kpts_b, idx_a, idx_b, n::Int)
+    i = _cuda_operator_index()
+    if i <= n
+        @inbounds ia = Int(idx_a[i])
+        @inbounds ib = Int(idx_b[i])
+        @inbounds pts_a[1, i] = kpts_a[1, ia]
+        @inbounds pts_a[2, i] = kpts_a[2, ia]
+        @inbounds pts_b[1, i] = kpts_b[1, ib]
+        @inbounds pts_b[2, i] = kpts_b[2, ib]
+    end
+    return nothing
+end
+
+function gather_coordinate_matches_cuda(
+    kpts_a::CUDA.CuMatrix{Float32},
+    kpts_b::CUDA.CuMatrix{Float32},
+    idx_a::CUDA.CuVector{Int32},
+    idx_b::CUDA.CuVector{Int32},
+    scores::CUDA.CuVector{Float32},
+)
+    k = length(idx_a)
+    if k == 0
+        return NeuralFeatures.CoordinateMatches(
+            CUDA.CuMatrix{Float32}(undef, 2, 0),
+            CUDA.CuMatrix{Float32}(undef, 2, 0),
+            CUDA.CuVector{Float32}(undef, 0),
+        )
+    end
+    pts_a = CUDA.CuMatrix{Float32}(undef, 2, k)
+    pts_b = CUDA.CuMatrix{Float32}(undef, 2, k)
+    threads = _CUDA_OPERATOR_THREADS
+    CUDA.@cuda threads=threads blocks=cld(k, threads) _cuda_gather_coords_kernel!(
+        pts_a, pts_b, kpts_a, kpts_b, idx_a, idx_b, k
+    )
+    return NeuralFeatures.CoordinateMatches(pts_a, pts_b, scores)
+end

@@ -180,3 +180,167 @@ end
         GC.gc()
     end
 end
+
+function _cuda_read_i32_golden(path::String)
+    st = NeuralFeatures.SafeTensors
+    bytes = read(path)
+    hlen = Int(ltoh(only(reinterpret(UInt64, view(bytes, 1:8)))))
+    header = String(bytes[9:(8 + hlen)])
+    adapted = replace(header, "\"dtype\":\"I32\"" => "\"dtype\":\"F32\"")
+    @assert ncodeunits(adapted) == hlen
+    copyto!(bytes, 9, codeunits(adapted), 1, hlen)
+    md, ts, names = st._parse_header(bytes, 9, 8 + hlen)
+    return st.SafeTensorsFile(path, bytes, 9 + hlen, md, ts, names)
+end
+
+@testset "SuperPoint, LightGlue & FeaturePipeline CUDA Parity (RTX 4070)" begin
+    CUDA.allowscalar(false)
+    dl_dir = joinpath(@__DIR__, "..", "fixtures", "downloads")
+    sp_ckpt = joinpath(dl_dir, "superpoint.safetensors")
+    lg_sp_ckpt = joinpath(dl_dir, "lightglue_superpoint.safetensors")
+    lg_al_ckpt = joinpath(dl_dir, "lightglue_aliked.safetensors")
+    golden_path = joinpath(dl_dir, "phase2a_golden.safetensors")
+
+    if !(isfile(sp_ckpt) && isfile(lg_sp_ckpt) && isfile(lg_al_ckpt) && isfile(golden_path))
+        @info "Skipping Phase 2A CUDA parity tests (downloaded fixtures not present)"
+        @test true
+    else
+        st = NeuralFeatures.SafeTensors
+        sf = _cuda_read_i32_golden(golden_path)
+        read_i32(key) = reinterpret(Int32, st.read_tensor(sf, key)::Vector{Float32})
+
+        ctx_fp32 = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = 0); precision = NeuralFeatures.FP32())
+        ctx_mp = NeuralFeatures.InferenceContext(
+            NeuralFeatures.CUDABackend(; device = 0);
+            precision = NeuralFeatures.MixedPrecision(NeuralFeatures.FP16(), NeuralFeatures.FP32()),
+        )
+
+        @testset "SuperPoint CUDA FP32, MixedPrecision & Zero-H2D" begin
+            sp_gpu = prepare(
+                NeuralFeatures.SuperPoint(; max_keypoints = 2048, keypoint_threshold = 0.005f0, nms_radius = 4);
+                context = ctx_fp32,
+                checkpoint_path = sp_ckpt,
+            )
+            img_a = st.read_tensor(sf, "sp_case1_img_a")::Array{Float32,4}
+            it_a = NeuralFeatures.ImageTensor(img_a, :WHCB)
+            it_a_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img_a), :WHCB)
+
+            fa_dev = extract(sp_gpu, it_a)
+            @test fa_dev.keypoints isa CUDA.CuMatrix{Float32}
+            @test fa_dev.descriptors isa CUDA.CuMatrix{Float32}
+            fa = NeuralFeatures.to_host(fa_dev)
+            pt_kpts = st.read_tensor(sf, "sp_case1_kpts_a")::Matrix{Float32}
+            pt_scores = st.read_tensor(sf, "sp_case1_scores_a")::Vector{Float32}
+            pt_descs = st.read_tensor(sf, "sp_case1_descs_a")::Matrix{Float32}
+            @test size(fa.keypoints) == size(pt_kpts)
+            @test maximum(abs.((fa.keypoints .- 1.0f0) .- pt_kpts)) < 1.0f-3
+            @test maximum(abs.(fa.scores .- pt_scores)) < 2.0f-4
+            @test isapprox(fa.descriptors, pt_descs; atol = 2f-4, rtol = 2f-4)
+
+            ws = NeuralFeatures.workspace(sp_gpu; height = 128, width = 160, batch = 1)
+            fa_dev_in = NeuralFeatures.to_host(NeuralFeatures.extract!(ws, sp_gpu, it_a_dev))
+            @test fa_dev_in.keypoints == fa.keypoints
+            @test fa_dev_in.scores == fa.scores
+
+            # Odd non-square RGB
+            rgb_a = st.read_tensor(sf, "sp_case2_img_a")::Array{Float32,4}
+            fa2 = NeuralFeatures.to_host(extract(sp_gpu, NeuralFeatures.ImageTensor(rgb_a, :WHCB)))
+            @test size(fa2.keypoints) == size(st.read_tensor(sf, "sp_case2_kpts_a")::Matrix{Float32})
+
+            # Flat image
+            flat = st.read_tensor(sf, "sp_case3_flat")::Array{Float32,4}
+            fa3 = NeuralFeatures.to_host(extract(sp_gpu, NeuralFeatures.ImageTensor(flat, :WHCB)))
+            @test size(fa3.keypoints) == (2, 0)
+
+            # MixedPrecision(FP16, FP32) SuperPoint
+            sp_mp = prepare(
+                NeuralFeatures.SuperPoint(; max_keypoints = 2048, keypoint_threshold = 0.005f0, nms_radius = 4);
+                context = ctx_mp,
+                checkpoint_path = sp_ckpt,
+            )
+            fa_mp = NeuralFeatures.to_host(extract(sp_mp, it_a_dev))
+            @test size(fa_mp.keypoints, 2) > 0
+            @test isapprox(fa_mp.descriptors, pt_descs; atol = 1f-2, rtol = 1f-2)
+        end
+
+        @testset "LightGlue CUDA Parity (:superpoint & :aliked)" begin
+            for key in (:superpoint, :aliked)
+                ckpt = key === :superpoint ? lg_sp_ckpt : lg_al_ckpt
+                if key === :superpoint
+                    ka = (st.read_tensor(sf, "sp_case1_kpts_a")::Matrix{Float32}) .+ 1.0f0
+                    da = st.read_tensor(sf, "sp_case1_descs_a")::Matrix{Float32}
+                    kb = (st.read_tensor(sf, "sp_case1_kpts_b")::Matrix{Float32}) .+ 1.0f0
+                    db = st.read_tensor(sf, "sp_case1_descs_b")::Matrix{Float32}
+                    fam = NeuralFeatures.SuperPointDescriptor()
+                else
+                    ka = (st.read_tensor(sf, "lg_al_kpts0")::Matrix{Float32}) .+ 1.0f0
+                    da = st.read_tensor(sf, "lg_al_descs0")::Matrix{Float32}
+                    kb = (st.read_tensor(sf, "lg_al_kpts1")::Matrix{Float32}) .+ 1.0f0
+                    db = st.read_tensor(sf, "lg_al_descs1")::Matrix{Float32}
+                    fam = NeuralFeatures.ALIKEDDescriptor()
+                end
+                fa_h = NeuralFeatures.Features(fam, ka, zeros(Float32, size(ka, 2)), da, (128, 160))
+                fb_h = NeuralFeatures.Features(fam, kb, zeros(Float32, size(kb, 2)), db, (128, 160))
+                fa_d = NeuralFeatures.Features(fam, CUDA.CuArray(ka), CUDA.zeros(Float32, size(ka, 2)), CUDA.CuArray(da), (128, 160))
+                fb_d = NeuralFeatures.Features(fam, CUDA.CuArray(kb), CUDA.zeros(Float32, size(kb, 2)), CUDA.CuArray(db), (128, 160))
+
+                for adaptive in (false, true)
+                    prefix = (key === :superpoint ? "lg_sp_" : "lg_al_") * (adaptive ? "adapt_" : "full_")
+                    spec = NeuralFeatures.LightGlue(
+                        key;
+                        depth_confidence = adaptive ? 0.95f0 : -1.0f0,
+                        width_confidence = adaptive ? 0.99f0 : -1.0f0,
+                    )
+                    lg_fp32 = prepare(spec; context = ctx_fp32, checkpoint_path = ckpt)
+                    m_dev = match_features(lg_fp32, fa_d, fb_d)
+                    @test m_dev.indices_a isa CUDA.CuVector{Int32}
+                    m_h = NeuralFeatures.to_host(m_dev)
+                    @test m_h.indices_a == read_i32(prefix * "idx_a") .+ Int32(1)
+                    @test m_h.indices_b == read_i32(prefix * "idx_b") .+ Int32(1)
+                    @test isapprox(m_h.scores, st.read_tensor(sf, prefix * "scores")::Vector{Float32}; atol = 5f-4, rtol = 5f-4)
+
+                    # Host Features staged onto GPU
+                    m_from_host = NeuralFeatures.to_host(match_features(lg_fp32, fa_h, fb_h))
+                    @test m_from_host.indices_a == m_h.indices_a
+
+                    # MixedPrecision FP16/FP32
+                    lg_mp = prepare(spec; context = ctx_mp, checkpoint_path = ckpt)
+                    m_mp = NeuralFeatures.to_host(match_features(lg_mp, fa_d, fb_d))
+                    @test m_mp.indices_a == m_h.indices_a
+                    @test m_mp.indices_b == m_h.indices_b
+                end
+            end
+        end
+
+        @testset "FeaturePipeline(SuperPoint, LightGlue) CUDA End-to-End" begin
+            img_a = st.read_tensor(sf, "sp_case1_img_a")::Array{Float32,4}
+            img_b = st.read_tensor(sf, "sp_case1_img_b")::Array{Float32,4}
+            it_a_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img_a), :WHCB)
+            it_b_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img_b), :WHCB)
+
+            pipe_spec = NeuralFeatures.FeaturePipeline(
+                NeuralFeatures.SuperPoint(; max_keypoints = 2048, keypoint_threshold = 0.005f0, nms_radius = 4),
+                NeuralFeatures.LightGlue(:superpoint; depth_confidence = 0.95f0, width_confidence = 0.99f0, filter_threshold = 0.1f0),
+            )
+            pipe_gpu = prepare(pipe_spec; context = ctx_fp32, checkpoint_path = (extractor = sp_ckpt, matcher = lg_sp_ckpt))
+            cm_dev = match_images(pipe_gpu, it_a_dev, it_b_dev)
+            @test cm_dev.keypoints_a isa CUDA.CuMatrix{Float32}
+            cm = NeuralFeatures.to_host(cm_dev)
+            pt_ia = Int.(read_i32("lg_sp_adapt_idx_a")) .+ 1
+            pt_ib = Int.(read_i32("lg_sp_adapt_idx_b")) .+ 1
+            pt_kpts_a = st.read_tensor(sf, "sp_case1_kpts_a")::Matrix{Float32}
+            pt_kpts_b = st.read_tensor(sf, "sp_case1_kpts_b")::Matrix{Float32}
+            @test size(cm.keypoints_a) == (2, length(pt_ia))
+            @test maximum(abs.((cm.keypoints_a .- 1.0f0) .- pt_kpts_a[:, pt_ia])) < 1.0f-3
+            @test maximum(abs.((cm.keypoints_b .- 1.0f0) .- pt_kpts_b[:, pt_ib])) < 1.0f-3
+
+            ws_pipe = NeuralFeatures.workspace(pipe_gpu; height = 128, width = 160, batch = 1, max_keypoints_a = 64, max_keypoints_b = 64)
+            cm2 = NeuralFeatures.to_host(NeuralFeatures.match_images!(ws_pipe, pipe_gpu, it_a_dev, it_b_dev))
+            @test cm2.keypoints_a == cm.keypoints_a
+            @test cm2.scores == cm.scores
+        end
+
+        sf = nothing
+        GC.gc()
+    end
+end

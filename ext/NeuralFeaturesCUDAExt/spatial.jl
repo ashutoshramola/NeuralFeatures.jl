@@ -380,32 +380,107 @@ end
     return nothing
 end
 
-function _cuda_grid_sample_kernel!(out, x, grid, bi::Int, mode::Val{M}) where {M}
+function _cuda_grid_sample_kernel!(out, x, grid, bi::Int, mode::Val{M}, align_corners::Bool) where {M}
     j = _cuda_operator_index()
     if j <= size(grid, 2)
         W, H = Float32(size(x, 1)), Float32(size(x, 2))
-        @inbounds u = ((grid[1, j] + 1.0f0) * W - 1.0f0) * 0.5f0
-        @inbounds v = ((grid[2, j] + 1.0f0) * H - 1.0f0) * 0.5f0
+        Wm1, Hm1 = Float32(size(x, 1) - 1), Float32(size(x, 2) - 1)
+        @inbounds gx, gy = grid[1, j], grid[2, j]
+        u = align_corners ? (size(x, 1) > 1 ? (gx + 1.0f0) * 0.5f0 * Wm1 : 0.0f0) :
+                            ((gx + 1.0f0) * W - 1.0f0) * 0.5f0
+        v = align_corners ? (size(x, 2) > 1 ? (gy + 1.0f0) * 0.5f0 * Hm1 : 0.0f0) :
+                            ((gy + 1.0f0) * H - 1.0f0) * 0.5f0
         _cuda_grid_point!(out, x, j, bi, u, v, mode)
     end
     return nothing
 end
 
 function _cuda_launch_grid_sample!(out::CUDA.DenseCuMatrix{Float32}, x::CUDA.CuArray{Float32,4},
-                                    grid::CUDA.DenseCuMatrix{Float32}, bi::Int, mode::Val{M}) where {M}
+                                    grid::CUDA.DenseCuMatrix{Float32}, bi::Int, mode::Val{M},
+                                    align_corners::Bool) where {M}
     isempty(out) && return out
     threads = _CUDA_OPERATOR_THREADS
-    CUDA.@cuda threads=threads blocks=cld(size(grid, 2), threads) _cuda_grid_sample_kernel!(out, x, grid, bi, mode)
+    CUDA.@cuda threads=threads blocks=cld(size(grid, 2), threads) _cuda_grid_sample_kernel!(
+        out, x, grid, bi, mode, align_corners
+    )
     return out
 end
 
 function cuda_grid_sample_2d!(out::CUDA.DenseCuMatrix{Float32}, x::CUDA.CuArray{Float32,4},
-                              grid::CUDA.DenseCuMatrix{Float32}, batch_idx::Int; mode::Symbol=:bilinear)
+                              grid::CUDA.DenseCuMatrix{Float32}, batch_idx::Int;
+                              mode::Symbol=:bilinear, align_corners::Bool=false)
     size(grid, 1) == 2 || throw(DimensionMismatch("sample grid must have two coordinate rows"))
     size(out) == (size(x, 3), size(grid, 2)) || throw(DimensionMismatch("incorrect grid sample output shape"))
     1 <= batch_idx <= size(x, 4) || throw(ArgumentError("sample batch index is out of bounds"))
-    mode === :nearest && return _cuda_launch_grid_sample!(out, x, grid, batch_idx, Val(:nearest))
-    mode === :bilinear && return _cuda_launch_grid_sample!(out, x, grid, batch_idx, Val(:bilinear))
-    mode === :bicubic && return _cuda_launch_grid_sample!(out, x, grid, batch_idx, Val(:bicubic))
+    mode === :nearest && return _cuda_launch_grid_sample!(out, x, grid, batch_idx, Val(:nearest), align_corners)
+    mode === :bilinear && return _cuda_launch_grid_sample!(out, x, grid, batch_idx, Val(:bilinear), align_corners)
+    mode === :bicubic && return _cuda_launch_grid_sample!(out, x, grid, batch_idx, Val(:bicubic), align_corners)
     throw(ArgumentError("unsupported sampling mode $mode"))
+end
+
+function _cuda_maxpool2d_kernel!(out, x, kw::Int, kh::Int, sx::Int, sy::Int, px::Int, py::Int)
+    i = _cuda_operator_index()
+    if i <= length(out)
+        Wout, Hout, C, _ = size(out)
+        Win, Hin = size(x, 1), size(x, 2)
+        ox, oy, c, bi = _cuda_spatial_index(i, Wout, Hout, C)
+        x0 = ox * sx - px + 1
+        y0 = oy * sy - py + 1
+        xlo = max(1, x0)
+        xhi = min(Win, x0 + kw - 1)
+        ylo = max(1, y0)
+        yhi = min(Hin, y0 + kh - 1)
+        best = -Inf32
+        @inbounds for iy in ylo:yhi, ix in xlo:xhi
+            best = max(best, Float32(x[ix, iy, c, bi]))
+        end
+        @inbounds out[i] = eltype(out)(best)
+    end
+    return nothing
+end
+
+function cuda_maxpool2d!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{T,4};
+                         kernel::Tuple{Int,Int},
+                         stride::Tuple{Int,Int} = kernel,
+                         padding::Tuple{Int,Int} = (0, 0)) where {T<:Union{Float32,Float16}}
+    Win, Hin, C, B = size(x)
+    Wout, Hout = NeuralFeatures.conv2d_out_size(Win, Hin, kernel...; stride = stride, padding = padding)
+    size(out) == (Wout, Hout, C, B) || throw(DimensionMismatch("incorrect maxpool output shape"))
+    isempty(out) && return out
+    threads = _CUDA_OPERATOR_THREADS
+    CUDA.@cuda threads=threads blocks=cld(length(out), threads) _cuda_maxpool2d_kernel!(
+        out, x, kernel[1], kernel[2], stride[1], stride[2], padding[1], padding[2]
+    )
+    return out
+end
+
+function _cuda_bt601_gray_kernel!(out, x, spatial::Int)
+    i = _cuda_operator_index()
+    if i <= length(out)
+        bi, xy = divrem(i - 1, spatial)
+        base = bi * 3 * spatial + xy + 1
+        @inbounds begin
+            r = Float32(x[base])
+            g = Float32(x[base + spatial])
+            b = Float32(x[base + 2 * spatial])
+            out[i] = eltype(out)(0.299f0 * r + 0.587f0 * g + 0.114f0 * b)
+        end
+    end
+    return nothing
+end
+
+function cuda_rgb_to_bt601_gray!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{Float32,4}) where {T<:Union{Float32,Float16}}
+    W, H, C, B = size(x)
+    size(out) == (W, H, 1, B) || throw(DimensionMismatch("incorrect grayscale output shape"))
+    isempty(out) && return out
+    if C == 1
+        return cuda_cast!(out, x)
+    elseif C == 3
+        spatial = W * H
+        threads = _CUDA_OPERATOR_THREADS
+        CUDA.@cuda threads=threads blocks=cld(length(out), threads) _cuda_bt601_gray_kernel!(out, x, spatial)
+        return out
+    else
+        throw(DimensionMismatch("Expected 1 or 3 input channels, got $C"))
+    end
 end

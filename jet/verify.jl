@@ -100,6 +100,31 @@ end
 
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.mnn_tiled!(ia, ib, ms, da, db, scratch)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.mnn_tiled!(ia, ib, ms, da, db, scratch)
+
+        t_x = rand(Float32, 6, 8)
+        t_out = similar(t_x)
+        t_g = ones(Float32, 6)
+        t_b = zeros(Float32, 6)
+        t_ct = ones(Float32, 1, 8)
+        t_st = zeros(Float32, 1, 8)
+        t_sdpa = zeros(Float32, 8, 2)
+        t_sim = rand(Float32, 4, 3)
+        t_assign = zeros(Float32, 5, 4)
+        t_za = zeros(Float32, 4)
+        t_zb = zeros(Float32, 3)
+        t_ra = zeros(Float32, 4)
+        t_rb = zeros(Float32, 3)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.layernorm!(t_out, t_x, t_g, t_b)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.layernorm!(t_out, t_x, t_g, t_b)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.gelu!(t_out, t_x)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.gelu!(t_out, t_x)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.rotary_embed_2d!(t_out, t_ct, t_st; head_dim = 2, num_heads = 3)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.rotary_embed_2d!(t_out, t_ct, t_st; head_dim = 2, num_heads = 3)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.sdpa!(t_out, t_x, t_x, t_x, t_sdpa; num_heads = 3)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.sdpa!(t_out, t_x, t_x, t_x, t_sdpa; num_heads = 3)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.lightglue_log_assignment!(t_assign, t_sim, t_za, t_zb, t_ra, t_rb)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.lightglue_log_assignment!(t_assign, t_sim, t_za, t_zb, t_ra, t_rb)
     end
 
     @testset "XFeat CPU Inference JET Analysis" begin
@@ -120,6 +145,33 @@ end
 
             JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(xfs, it, it)
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(xfs, it, it)
+        end
+    end
+
+    @testset "SuperPoint & LightGlue CPU JET Analysis" begin
+        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
+        sp_ckpt = joinpath(dl_dir, "superpoint.safetensors")
+        lg_ckpt = joinpath(dl_dir, "lightglue_superpoint.safetensors")
+        if isfile(sp_ckpt) && isfile(lg_ckpt)
+            sp = NeuralFeatures.prepare(NeuralFeatures.SuperPoint(); checkpoint_path = sp_ckpt)
+            lg = NeuralFeatures.prepare(NeuralFeatures.LightGlue(:superpoint); checkpoint_path = lg_ckpt)
+            pipe = NeuralFeatures.prepare(sp, lg)
+            img = rand(Float32, 64, 64)
+            it = NeuralFeatures.ImageTensor(img)
+            ws_sp = NeuralFeatures.workspace(sp; height = 64, width = 64, batch = 1)
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws_sp, sp, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws_sp, sp, it)
+
+            fa = NeuralFeatures.Features(NeuralFeatures.SuperPointDescriptor(), rand(Float32, 2, 12) .+ 1.0f0, rand(Float32, 12), rand(Float32, 256, 12), (64, 64))
+            ws_lg = NeuralFeatures.workspace(lg; max_keypoints_a = 12, max_keypoints_b = 12)
+            out_lg = NeuralFeatures.SparseMatches(zeros(Int32, 12), zeros(Int32, 12), zeros(Float32, 12))
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_features!(out_lg, ws_lg, lg, fa, fa)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_features!(out_lg, ws_lg, lg, fa, fa)
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
         end
     end
 

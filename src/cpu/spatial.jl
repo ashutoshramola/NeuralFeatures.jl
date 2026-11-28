@@ -232,25 +232,29 @@ end
 end
 
 function _grid_sample_points!(out::AbstractMatrix{Float32}, x::Array{Float32,4}, grid::AbstractMatrix{Float32},
-                               bi::Int, mode::Val{M}) where {M}
+                               bi::Int, mode::Val{M}, align_corners::Bool) where {M}
     Base.require_one_based_indexing(out, grid)
     W, H = Float32(size(x, 1)), Float32(size(x, 2))
+    Wm1, Hm1 = Float32(size(x, 1) - 1), Float32(size(x, 2) - 1)
     @inbounds for j in axes(grid, 2)
-        u = ((grid[1, j] + 1.0f0) * W - 1.0f0) * 0.5f0
-        v = ((grid[2, j] + 1.0f0) * H - 1.0f0) * 0.5f0
+        gx, gy = grid[1, j], grid[2, j]
+        u = align_corners ? (size(x, 1) > 1 ? (gx + 1.0f0) * 0.5f0 * Wm1 : 0.0f0) :
+                            ((gx + 1.0f0) * W - 1.0f0) * 0.5f0
+        v = align_corners ? (size(x, 2) > 1 ? (gy + 1.0f0) * 0.5f0 * Hm1 : 0.0f0) :
+                            ((gy + 1.0f0) * H - 1.0f0) * 0.5f0
         _grid_sample_point!(out, x, j, bi, u, v, mode)
     end
     return out
 end
 
 function grid_sample_2d!(out::AbstractMatrix{Float32}, x::Array{Float32,4}, grid::AbstractMatrix{Float32},
-                         batch_idx::Int; mode::Symbol=:bilinear)
+                         batch_idx::Int; mode::Symbol=:bilinear, align_corners::Bool=false)
     size(grid, 1) == 2 || throw(DimensionMismatch("sample grid must have two coordinate rows"))
     size(out) == (size(x, 3), size(grid, 2)) || throw(DimensionMismatch("incorrect grid sample output shape"))
     1 <= batch_idx <= size(x, 4) || throw(ArgumentError("sample batch index is out of bounds"))
-    mode === :nearest && return _grid_sample_points!(out, x, grid, batch_idx, Val(:nearest))
-    mode === :bilinear && return _grid_sample_points!(out, x, grid, batch_idx, Val(:bilinear))
-    mode === :bicubic && return _grid_sample_points!(out, x, grid, batch_idx, Val(:bicubic))
+    mode === :nearest && return _grid_sample_points!(out, x, grid, batch_idx, Val(:nearest), align_corners)
+    mode === :bilinear && return _grid_sample_points!(out, x, grid, batch_idx, Val(:bilinear), align_corners)
+    mode === :bicubic && return _grid_sample_points!(out, x, grid, batch_idx, Val(:bicubic), align_corners)
     throw(ArgumentError("unsupported sampling mode $mode"))
 end
 
