@@ -5,12 +5,16 @@
     return ox, oy, c + 1, bi + 1
 end
 
-@inline function _cuda_resize_axis(o::Int, from::Int, to::Int, scale::Union{Nothing,Float32})
+@inline function _cuda_resize_axis(o::Int, from::Int, to::Int, scale::Union{Nothing,Float32}, align_corners::Bool = false)
     if scale === nothing && from == to
         return o + 1, o + 1, 0.0f0
     end
-    center = Float32(o) + 0.5f0
-    src = scale === nothing ? center * (Float32(from) / Float32(to)) - 0.5f0 : center / scale - 0.5f0
+    if align_corners
+        src = (from == 1 || to == 1) ? 0.0f0 : Float32(o) * (Float32(from - 1) / Float32(to - 1))
+    else
+        center = Float32(o) + 0.5f0
+        src = scale === nothing ? center * (Float32(from) / Float32(to)) - 0.5f0 : center / scale - 0.5f0
+    end
     pos = clamp(src, 0.0f0, Float32(from - 1))
     i = unsafe_trunc(Int, floor(pos))
     i >= from - 1 && return from, from, 0.0f0
@@ -45,13 +49,13 @@ function cuda_cast!(out::CUDA.CuArray{Tout,N}, x::CUDA.CuArray{Tin,N}) where {
     return out
 end
 
-function _cuda_resize_bilinear_kernel!(out, x, scale_x, scale_y)
+function _cuda_resize_bilinear_kernel!(out, x, scale_x, scale_y, align_corners::Bool)
     i = _cuda_operator_index()
     if i <= length(out)
         Wout, Hout, C, _ = size(out)
         ox, oy, c, bi = _cuda_spatial_index(i, Wout, Hout, C)
-        x0, x1, tx = _cuda_resize_axis(ox, size(x, 1), Wout, scale_x)
-        y0, y1, ty = _cuda_resize_axis(oy, size(x, 2), Hout, scale_y)
+        x0, x1, tx = _cuda_resize_axis(ox, size(x, 1), Wout, scale_x, align_corners)
+        y0, y1, ty = _cuda_resize_axis(oy, size(x, 2), Hout, scale_y, align_corners)
         @inbounds begin
             lo = _cuda_lerp(Float32(x[x0, y0, c, bi]), Float32(x[x1, y0, c, bi]), tx)
             hi = _cuda_lerp(Float32(x[x0, y1, c, bi]), Float32(x[x1, y1, c, bi]), tx)
@@ -63,7 +67,8 @@ end
 
 function cuda_resize_bilinear!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{T,4};
                                scale_x::Union{Nothing,Float32}=nothing,
-                               scale_y::Union{Nothing,Float32}=nothing) where {T<:Union{Float32,Float16}}
+                               scale_y::Union{Nothing,Float32}=nothing,
+                               align_corners::Bool=false) where {T<:Union{Float32,Float16}}
     Win, Hin, C, B = size(x)
     Wout, Hout, Cout, Bout = size(out)
     (C, B) == (Cout, Bout) || throw(DimensionMismatch("resize must preserve channels and batch"))
@@ -76,7 +81,9 @@ function cuda_resize_bilinear!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{T,4};
     end
     isempty(out) && return out
     threads = _CUDA_OPERATOR_THREADS
-    CUDA.@cuda threads=threads blocks=cld(length(out), threads) _cuda_resize_bilinear_kernel!(out, x, scale_x, scale_y)
+    CUDA.@cuda threads=threads blocks=cld(length(out), threads) _cuda_resize_bilinear_kernel!(
+        out, x, scale_x, scale_y, align_corners
+    )
     return out
 end
 
@@ -483,4 +490,72 @@ function cuda_rgb_to_bt601_gray!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{Float32
     else
         throw(DimensionMismatch("Expected 1 or 3 input channels, got $C"))
     end
+end
+
+function _cuda_gray_to_rgb_kernel!(out, x, spatial::Int)
+    i = _cuda_operator_index()
+    if i <= length(x)
+        bi, xy = divrem(i - 1, spatial)
+        v = eltype(out)(x[i])
+        base = bi * 3 * spatial + xy + 1
+        @inbounds begin
+            out[base] = v
+            out[base + spatial] = v
+            out[base + 2 * spatial] = v
+        end
+    end
+    return nothing
+end
+
+function cuda_grayscale_to_rgb!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{Float32,4}) where {T<:Union{Float32,Float16}}
+    W, H, C, B = size(x)
+    size(out) == (W, H, 3, B) || throw(DimensionMismatch("incorrect RGB output shape"))
+    isempty(out) && return out
+    if C == 3
+        return cuda_cast!(out, x)
+    elseif C == 1
+        threads = _CUDA_OPERATOR_THREADS
+        CUDA.@cuda threads=threads blocks=cld(length(x), threads) _cuda_gray_to_rgb_kernel!(out, x, W * H)
+        return out
+    else
+        throw(DimensionMismatch("Expected 1 or 3 input channels, got $C"))
+    end
+end
+
+function _cuda_avgpool2d_kernel!(out, x, kw::Int, kh::Int, sx::Int, sy::Int, px::Int, py::Int, count_include_pad::Bool)
+    i = _cuda_operator_index()
+    if i <= length(out)
+        Wout, Hout, C, _ = size(out)
+        Win, Hin = size(x, 1), size(x, 2)
+        ox, oy, c, bi = _cuda_spatial_index(i, Wout, Hout, C)
+        x0 = ox * sx - px + 1
+        y0 = oy * sy - py + 1
+        xlo = max(1, x0)
+        xhi = min(Win, x0 + kw - 1)
+        ylo = max(1, y0)
+        yhi = min(Hin, y0 + kh - 1)
+        total = 0.0f0
+        @inbounds for iy in ylo:yhi, ix in xlo:xhi
+            total += Float32(x[ix, iy, c, bi])
+        end
+        denom = count_include_pad ? Float32(kw * kh) : Float32(max(0, xhi - xlo + 1) * max(0, yhi - ylo + 1))
+        @inbounds out[i] = eltype(out)(total / denom)
+    end
+    return nothing
+end
+
+function cuda_avgpool2d!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{T,4};
+                        kernel::Tuple{Int,Int},
+                        stride::Tuple{Int,Int} = kernel,
+                        padding::Tuple{Int,Int} = (0, 0),
+                        count_include_pad::Bool = true) where {T<:Union{Float32,Float16}}
+    Win, Hin, C, B = size(x)
+    Wout, Hout = NeuralFeatures.conv2d_out_size(Win, Hin, kernel...; stride = stride, padding = padding)
+    size(out) == (Wout, Hout, C, B) || throw(DimensionMismatch("incorrect avgpool output shape"))
+    isempty(out) && return out
+    threads = _CUDA_OPERATOR_THREADS
+    CUDA.@cuda threads=threads blocks=cld(length(out), threads) _cuda_avgpool2d_kernel!(
+        out, x, kernel[1], kernel[2], stride[1], stride[2], padding[1], padding[2], count_include_pad
+    )
+    return out
 end

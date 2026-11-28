@@ -108,12 +108,20 @@ function maxpool2d!(out::Array{Float32,4}, x::Array{Float32,4}; kernel::Tuple{In
 end
 
 @inline function _resize_axis(out_index::Int, in_size::Int, out_size::Int,
-                              ratio::Float32, scale::Union{Nothing,Float32})
+                              ratio::Float32, scale::Union{Nothing,Float32}, align_corners::Bool = false)
     if scale === nothing && in_size == out_size
         return out_index, out_index, 0.0f0
     end
-    center = Float32(out_index - 1) + 0.5f0
-    source = scale === nothing ? center * ratio - 0.5f0 : center / scale - 0.5f0
+    if align_corners
+        source = if in_size == 1 || out_size == 1
+            0.0f0
+        else
+            Float32(out_index - 1) * (Float32(in_size - 1) / Float32(out_size - 1))
+        end
+    else
+        center = Float32(out_index - 1) + 0.5f0
+        source = scale === nothing ? center * ratio - 0.5f0 : center / scale - 0.5f0
+    end
     sx = clamp(source, 0.0f0, Float32(in_size - 1))
     base = floor(Int, sx)
     # The Float32 upper bound can round up for very large input axes.
@@ -124,7 +132,8 @@ end
 @inline _resize_lerp(a::Float32, b::Float32, t::Float32) = t == 0.0f0 ? a : (1.0f0 - t) * a + t * b
 
 function _resize_rows!(lo::Int, hi::Int, out::Array{Float32,4}, x::Array{Float32,4},
-                       scale_x::Union{Nothing,Float32}, scale_y::Union{Nothing,Float32})
+                       scale_x::Union{Nothing,Float32}, scale_y::Union{Nothing,Float32},
+                       align_corners::Bool)
     Win, Hin, _, _ = size(x)
     Wout, Hout, C, _ = size(out)
     ratio_x = Float32(Win) / Float32(Wout)
@@ -133,9 +142,9 @@ function _resize_rows!(lo::Int, hi::Int, out::Array{Float32,4}, x::Array{Float32
         plane, y = divrem(row - 1, Hout)
         b0, c0 = divrem(plane, C)
         oy, c, bi = y + 1, c0 + 1, b0 + 1
-        y0, y1, ty = _resize_axis(oy, Hin, Hout, ratio_y, scale_y)
+        y0, y1, ty = _resize_axis(oy, Hin, Hout, ratio_y, scale_y, align_corners)
         for ox in 1:Wout
-            x0, x1, tx = _resize_axis(ox, Win, Wout, ratio_x, scale_x)
+            x0, x1, tx = _resize_axis(ox, Win, Wout, ratio_x, scale_x, align_corners)
             lo_val = _resize_lerp(x[x0, y0, c, bi], x[x1, y0, c, bi], tx)
             hi_val = _resize_lerp(x[x0, y1, c, bi], x[x1, y1, c, bi], tx)
             out[ox, oy, c, bi] = _resize_lerp(lo_val, hi_val, ty)
@@ -146,10 +155,11 @@ end
 
 const _RESIZE_ROWS = _CPUStaticRows(_resize_rows!,
     (Ref(_CPU_EMPTY_IMAGE), Ref(_CPU_EMPTY_IMAGE), Ref{Union{Nothing,Float32}}(nothing),
-     Ref{Union{Nothing,Float32}}(nothing)))
+     Ref{Union{Nothing,Float32}}(nothing), Ref(false)))
 
 function resize_bilinear!(out::Array{Float32,4}, x::Array{Float32,4};
-                          scale_x::Union{Nothing,Float32}=nothing, scale_y::Union{Nothing,Float32}=nothing)
+                          scale_x::Union{Nothing,Float32}=nothing, scale_y::Union{Nothing,Float32}=nothing,
+                          align_corners::Bool=false)
     Win, Hin, C, B = size(x)
     Wout, Hout, Cout, Bout = size(out)
     (C, B) == (Cout, Bout) || throw(DimensionMismatch("resize must preserve channels and batch"))
@@ -160,7 +170,7 @@ function resize_bilinear!(out::Array{Float32,4}, x::Array{Float32,4};
         return copyto!(out, x)
     end
 
-    _cpu_rows!(_RESIZE_ROWS, Hout * C * B, length(out) >= 16_384, out, x, scale_x, scale_y)
+    _cpu_rows!(_RESIZE_ROWS, Hout * C * B, length(out) >= 16_384, out, x, scale_x, scale_y, align_corners)
     return out
 end
 

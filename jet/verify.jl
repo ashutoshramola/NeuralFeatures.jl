@@ -175,6 +175,42 @@ end
         end
     end
 
+    @testset "Deformable Conv & ALIKED CPU JET Analysis" begin
+        x_d = rand(Float32, 8, 8, 4, 1)
+        off_d = randn(Float32, 8, 8, 18, 1) .* 0.3f0
+        w_d = randn(Float32, 3, 3, 4, 4) .* 0.1f0
+        b_d = zeros(Float32, 4)
+        out_d = similar(x_d)
+        sc_d = Vector{Float32}(undef, 9 * 4 * 64)
+        pad_out = Array{Float32,4}(undef, 12, 12, 4, 1)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.selu!(out_d, x_d)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.selu!(out_d, x_d)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.replicate_pad2d!(pad_out, x_d, 2, 2, 2, 2)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.replicate_pad2d!(pad_out, x_d, 2, 2, 2, 2)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.unpad2d!(out_d, pad_out, 2, 2)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.unpad2d!(out_d, pad_out, 2, 2)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.deform_conv2d!(out_d, x_d, off_d, w_d, b_d, sc_d)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.deform_conv2d!(out_d, x_d, off_d, w_d, b_d, sc_d)
+
+        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
+        al_ckpt = joinpath(dl_dir, "aliked_n16.safetensors")
+        lg_ckpt = joinpath(dl_dir, "lightglue_aliked.safetensors")
+        if isfile(al_ckpt) && isfile(lg_ckpt)
+            al = NeuralFeatures.prepare(NeuralFeatures.ALIKED(); checkpoint_path = al_ckpt)
+            lg = NeuralFeatures.prepare(NeuralFeatures.LightGlue(:aliked); checkpoint_path = lg_ckpt)
+            pipe = NeuralFeatures.prepare(al, lg)
+            img = rand(Float32, 64, 64, 3)
+            it = NeuralFeatures.ImageTensor(img, :HWC)
+            ws_al = NeuralFeatures.workspace(al; height = 64, width = 64, batch = 1)
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws_al, al, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws_al, al, it)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
+        end
+    end
+
     @testset "SafeTensors Reader JET Analysis" begin
         mktempdir() do dir
             try

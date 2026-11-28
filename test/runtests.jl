@@ -29,5 +29,7 @@ using NeuralFeatures
     include("xfeat_parity.jl")
     include("superpoint_parity.jl")
     include("lightglue_parity.jl")
+    include("aliked_ops.jl")
+    include("aliked_parity.jl")
     include("geometry.jl")
 end

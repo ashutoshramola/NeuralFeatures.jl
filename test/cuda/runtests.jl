@@ -344,3 +344,114 @@ end
         GC.gc()
     end
 end
+
+@testset "ALIKED-N16 & FeaturePipeline(ALIKED, LightGlue) CUDA Parity (RTX 4070)" begin
+    CUDA.allowscalar(false)
+    dl_dir = joinpath(@__DIR__, "..", "fixtures", "downloads")
+    al_ckpt = joinpath(dl_dir, "aliked_n16.safetensors")
+    lg_al_ckpt = joinpath(dl_dir, "lightglue_aliked.safetensors")
+    golden_path = joinpath(dl_dir, "phase2b_golden.safetensors")
+
+    if !(isfile(al_ckpt) && isfile(lg_al_ckpt) && isfile(golden_path))
+        @info "Skipping Phase 2B ALIKED CUDA parity tests (downloaded fixtures not present)"
+        @test true
+    else
+        st = NeuralFeatures.SafeTensors
+        sf = st.load_safetensors(golden_path)
+        ctx_fp32 = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = 0); precision = NeuralFeatures.FP32())
+        ctx_mp = NeuralFeatures.InferenceContext(
+            NeuralFeatures.CUDABackend(; device = 0);
+            precision = NeuralFeatures.MixedPrecision(NeuralFeatures.FP16(), NeuralFeatures.FP32()),
+        )
+
+        @testset "ALIKED-N16 CUDA FP32, MixedPrecision & Zero-H2D" begin
+            al_gpu = prepare(
+                NeuralFeatures.ALIKED(; variant = :n16, max_keypoints = 4096, detection_threshold = 0.2f0);
+                context = ctx_fp32,
+                checkpoint_path = al_ckpt,
+            )
+
+            # Case 1: Grayscale (128x160)
+            img_a = st.read_tensor(sf, "al_case1_img_a")::Array{Float32,4}
+            it_a = NeuralFeatures.ImageTensor(img_a, :WHCB)
+            it_a_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img_a), :WHCB)
+
+            fa_dev = extract(al_gpu, it_a)
+            @test fa_dev.keypoints isa CUDA.CuMatrix{Float32}
+            @test fa_dev.descriptors isa CUDA.CuMatrix{Float32}
+            fa = NeuralFeatures.to_host(fa_dev)
+            pt_kpts1 = st.read_tensor(sf, "al_case1_kpts_a")::Matrix{Float32}
+            pt_scores1 = st.read_tensor(sf, "al_case1_scores_a")::Vector{Float32}
+            pt_descs1 = st.read_tensor(sf, "al_case1_descs_a")::Matrix{Float32}
+            @test size(fa.keypoints) == size(pt_kpts1)
+            @test maximum(abs.((fa.keypoints .- 1.0f0) .- pt_kpts1)) < 1.0f-3
+            @test maximum(abs.(fa.scores .- pt_scores1)) < 2.0f-4
+            @test isapprox(fa.descriptors, pt_descs1; atol = 5f-4, rtol = 5f-4)
+
+            ws = NeuralFeatures.workspace(al_gpu; height = 128, width = 160, batch = 1)
+            fa_dev_in = NeuralFeatures.to_host(NeuralFeatures.extract!(ws, al_gpu, it_a_dev))
+            @test fa_dev_in.keypoints == fa.keypoints
+            @test fa_dev_in.scores == fa.scores
+            @test isapprox(fa_dev_in.descriptors, fa.descriptors; atol = 1f-5, rtol = 1f-5)
+
+            # Case 2: Odd non-square RGB (137x195x3)
+            img2_a = st.read_tensor(sf, "al_case2_img_a")::Array{Float32,4}
+            fa2 = NeuralFeatures.to_host(extract(al_gpu, NeuralFeatures.ImageTensor(img2_a, :WHCB)))
+            pt_kpts2 = st.read_tensor(sf, "al_case2_kpts_a")::Matrix{Float32}
+            pt_descs2 = st.read_tensor(sf, "al_case2_descs_a")::Matrix{Float32}
+            @test size(fa2.keypoints) == size(pt_kpts2)
+            @test maximum(abs.((fa2.keypoints .- 1.0f0) .- pt_kpts2)) < 1.0f-3
+            @test isapprox(fa2.descriptors, pt_descs2; atol = 5f-4, rtol = 5f-4)
+
+            # Case 3: Flat constant (96x96) fallback threshold
+            flat = st.read_tensor(sf, "al_case3_flat")::Array{Float32,4}
+            fa3 = NeuralFeatures.to_host(extract(al_gpu, NeuralFeatures.ImageTensor(flat, :WHCB)))
+            pt_kpts3 = st.read_tensor(sf, "al_case3_kpts")::Matrix{Float32}
+            @test size(fa3.keypoints) == size(pt_kpts3)
+            @test maximum(abs.((fa3.keypoints .- 1.0f0) .- pt_kpts3)) < 1.0f-3
+
+            # MixedPrecision(FP16, FP32)
+            al_mp = prepare(
+                NeuralFeatures.ALIKED(; variant = :n16, max_keypoints = 4096, detection_threshold = 0.2f0);
+                context = ctx_mp,
+                checkpoint_path = al_ckpt,
+            )
+            fa_mp = NeuralFeatures.to_host(extract(al_mp, it_a_dev))
+            @test size(fa_mp.keypoints, 2) >= round(Int, 0.9 * size(pt_kpts1, 2))
+            @test maximum(abs.(fa_mp.scores)) <= 1.0f0
+        end
+
+        @testset "FeaturePipeline(ALIKED, LightGlue) Commercial-Safe CUDA End-to-End" begin
+            img_a = st.read_tensor(sf, "al_case1_img_a")::Array{Float32,4}
+            img_b = st.read_tensor(sf, "al_case1_img_b")::Array{Float32,4}
+            it_a_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img_a), :WHCB)
+            it_b_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img_b), :WHCB)
+
+            pipe_spec = NeuralFeatures.FeaturePipeline(
+                NeuralFeatures.ALIKED(; variant = :n16, max_keypoints = 4096, detection_threshold = 0.2f0),
+                NeuralFeatures.LightGlue(:aliked; depth_confidence = 0.95f0, width_confidence = 0.99f0, filter_threshold = 0.1f0),
+            )
+            pipe_gpu = prepare(pipe_spec; context = ctx_fp32, checkpoint_path = (extractor = al_ckpt, matcher = lg_al_ckpt))
+            cm_dev = match_images(pipe_gpu, it_a_dev, it_b_dev)
+            @test cm_dev.keypoints_a isa CUDA.CuMatrix{Float32}
+            cm = NeuralFeatures.to_host(cm_dev)
+            pt_ia = Int.(st.read_tensor(sf, "al_case1_lg_idx_a")) .+ 1
+            pt_ib = Int.(st.read_tensor(sf, "al_case1_lg_idx_b")) .+ 1
+            pt_kpts_a = st.read_tensor(sf, "al_case1_kpts_a")::Matrix{Float32}
+            pt_kpts_b = st.read_tensor(sf, "al_case1_kpts_b")::Matrix{Float32}
+            pt_scores = st.read_tensor(sf, "al_case1_lg_scores")::Vector{Float32}
+            @test size(cm.keypoints_a) == (2, length(pt_ia))
+            @test maximum(abs.((cm.keypoints_a .- 1.0f0) .- pt_kpts_a[:, pt_ia])) < 1.0f-3
+            @test maximum(abs.((cm.keypoints_b .- 1.0f0) .- pt_kpts_b[:, pt_ib])) < 1.0f-3
+            @test isapprox(cm.scores, pt_scores; atol = 5f-4, rtol = 5f-4)
+
+            ws_pipe = NeuralFeatures.workspace(pipe_gpu; height = 128, width = 160, batch = 1, max_keypoints_a = 128, max_keypoints_b = 128)
+            cm2 = NeuralFeatures.to_host(NeuralFeatures.match_images!(ws_pipe, pipe_gpu, it_a_dev, it_b_dev))
+            @test cm2.keypoints_a == cm.keypoints_a
+            @test cm2.scores == cm.scores
+        end
+
+        sf = nothing
+        GC.gc()
+    end
+end
