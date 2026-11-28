@@ -1,29 +1,35 @@
-struct FoldedConvLayer
-    weight::Array{Float32,4}
-    bias::Vector{Float32}
+struct FoldedConvLayer{A4<:AbstractArray{Float32,4}, A1<:AbstractVector{Float32}}
+    weight::A4
+    bias::A1
     stride::Tuple{Int,Int}
     padding::Tuple{Int,Int}
 end
 
-struct FoldedLinearLayer
-    weight::Matrix{Float32}
-    bias::Vector{Float32}
+struct FoldedLinearLayer{A2<:AbstractMatrix{Float32}, A1<:AbstractVector{Float32}}
+    weight::A2
+    bias::A1
 end
 
-struct XFeatWeights
-    block1::NTuple{4,FoldedConvLayer}
-    skip1_weight::Array{Float32,4}
-    skip1_bias::Vector{Float32}
-    block2::NTuple{2,FoldedConvLayer}
-    block3::NTuple{3,FoldedConvLayer}
-    block4::NTuple{3,FoldedConvLayer}
-    block5::NTuple{4,FoldedConvLayer}
-    block_fusion::NTuple{3,FoldedConvLayer}
-    heatmap_head::NTuple{3,FoldedConvLayer}
-    keypoint_head::NTuple{4,FoldedConvLayer}
-    fine_matcher_hidden::NTuple{4,FoldedLinearLayer}
-    fine_matcher_out::FoldedLinearLayer
+struct XFeatWeights{
+    A4<:AbstractArray{Float32,4},
+    A1<:AbstractVector{Float32},
+    A2<:AbstractMatrix{Float32},
+}
+    block1::NTuple{4,FoldedConvLayer{A4,A1}}
+    skip1_weight::A4
+    skip1_bias::A1
+    block2::NTuple{2,FoldedConvLayer{A4,A1}}
+    block3::NTuple{3,FoldedConvLayer{A4,A1}}
+    block4::NTuple{3,FoldedConvLayer{A4,A1}}
+    block5::NTuple{4,FoldedConvLayer{A4,A1}}
+    block_fusion::NTuple{3,FoldedConvLayer{A4,A1}}
+    heatmap_head::NTuple{3,FoldedConvLayer{A4,A1}}
+    keypoint_head::NTuple{4,FoldedConvLayer{A4,A1}}
+    fine_matcher_hidden::NTuple{4,FoldedLinearLayer{A2,A1}}
+    fine_matcher_out::FoldedLinearLayer{A2,A1}
 end
+
+const XFeatCPUWeights = XFeatWeights{Array{Float32,4},Vector{Float32},Matrix{Float32}}
 
 function _validate_shape(sf::SafeTensors.SafeTensorsFile, name::String, expected_shape::Tuple{Vararg{Int}})
     desc = SafeTensors.tensor_info(sf, name)
@@ -38,7 +44,7 @@ function _load_conv_bn_layer(
     pt_shape::Tuple{Int,Int,Int,Int};
     stride::Tuple{Int,Int} = (1, 1),
     padding::Tuple{Int,Int} = (1, 1),
-)::FoldedConvLayer
+)::FoldedConvLayer{Array{Float32,4},Vector{Float32}}
     cout = pt_shape[1]
     w = _validate_shape(sf, "$prefix.layer.0.weight", pt_shape)::Array{Float32,4}
     mean = _validate_shape(sf, "$prefix.layer.1.running_mean", (cout,))::Vector{Float32}
@@ -55,7 +61,7 @@ function _load_plain_conv_layer(
     pt_shape::Tuple{Int,Int,Int,Int};
     stride::Tuple{Int,Int} = (1, 1),
     padding::Tuple{Int,Int} = (0, 0),
-)::FoldedConvLayer
+)::FoldedConvLayer{Array{Float32,4},Vector{Float32}}
     cout = pt_shape[1]
     w = _validate_shape(sf, "$prefix.weight", pt_shape)::Array{Float32,4}
     b = _validate_shape(sf, "$prefix.bias", (cout,))::Vector{Float32}
@@ -68,7 +74,7 @@ function _load_linear_bn_layer(
     bn_idx::Int,
     dout::Int,
     din::Int,
-)::FoldedLinearLayer
+)::FoldedLinearLayer{Matrix{Float32},Vector{Float32}}
     w_raw = _validate_shape(sf, "fine_matcher.$lin_idx.weight", (dout, din))::Matrix{Float32}
     w = collect(transpose(w_raw))
     b = _validate_shape(sf, "fine_matcher.$lin_idx.bias", (dout,))::Vector{Float32}
@@ -80,7 +86,7 @@ function _load_linear_bn_layer(
     return FoldedLinearLayer(wf, bf)
 end
 
-function load_xfeat_weights(path::AbstractString)::XFeatWeights
+function load_xfeat_weights(path::AbstractString)::XFeatCPUWeights
     sf = SafeTensors.load_safetensors(path)
 
     block1 = (

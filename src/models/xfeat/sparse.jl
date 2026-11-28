@@ -1,16 +1,37 @@
 function prepare(
     spec::XFeat;
-    context::InferenceContext{CPU,FP32} = InferenceContext(),
+    context::InferenceContext = InferenceContext(),
     checkpoint_path::Union{Nothing,AbstractString} = nothing,
+)
+    return _prepare_xfeat(spec, context, checkpoint_path)
+end
+
+function _prepare_xfeat(
+    spec::XFeat,
+    context::InferenceContext{CPU,FP32},
+    checkpoint_path::Union{Nothing,AbstractString},
 )
     ckpt = checkpoint_info(:xfeat)
     resolved = resolve_checkpoint(ckpt; path = checkpoint_path, verify_hash = true)
     weights = load_xfeat_weights(resolved)
-    return PreparedModel{XFeat,CPU,FP32,XFeatWeights}(spec, context, weights)
+    return PreparedModel{XFeat,CPU,FP32,XFeatCPUWeights}(spec, context, weights)
+end
+
+function _prepare_xfeat(
+    spec::XFeat,
+    context::InferenceContext{CUDABackend,P},
+    checkpoint_path::Union{Nothing,AbstractString},
+) where {P<:AbstractPrecision}
+    ext = _cuda_ext()
+    ext === nothing && error("CUDA extension not loaded. Run `using CUDA, cuDNN` to prepare XFeat on CUDABackend.")
+    ckpt = checkpoint_info(:xfeat)
+    resolved = resolve_checkpoint(ckpt; path = checkpoint_path, verify_hash = true)
+    cpu_weights = load_xfeat_weights(resolved)
+    return Base.invokelatest(ext.prepare_xfeat_cuda, spec, context, cpu_weights)
 end
 
 function workspace(
-    model::PreparedModel{XFeat,CPU,FP32,XFeatWeights};
+    model::PreparedModel{XFeat,CPU,FP32,XFeatCPUWeights};
     height::Int,
     width::Int,
     batch::Int = 1,
@@ -20,9 +41,22 @@ function workspace(
     return XFeatCPUWorkspace(height, width; batch = batch, top_k = model.spec.top_k)
 end
 
+function workspace(
+    model::PreparedModel{XFeat,CUDABackend,P,W};
+    height::Int,
+    width::Int,
+    batch::Int = 1,
+) where {P<:AbstractPrecision,W}
+    ext = _cuda_ext()
+    ext === nothing && error("CUDA extension not loaded. Run `using CUDA, cuDNN` before allocating CUDA workspaces.")
+    height >= 32 && width >= 32 || throw(ArgumentError("XFeat requires image height and width >= 32, got ($height, $width)"))
+    batch == 1 || throw(ArgumentError("Batch > 1 workspace for XFeat is not yet enabled (got batch=$batch)"))
+    return Base.invokelatest(ext.xfeat_cuda_workspace, model, height, width, batch)
+end
+
 function _xfeat_sparse_extract(
     ws::XFeatCPUWorkspace,
-    weights::XFeatWeights,
+    weights::XFeatCPUWeights,
     img_whcb::Array{Float32,4},
     top_k::Int,
     detection_threshold::Float32,
@@ -127,7 +161,7 @@ function _xfeat_sparse_extract(
 end
 
 function extract(
-    extractor::PreparedModel{XFeat,CPU,FP32,XFeatWeights},
+    extractor::PreparedModel{XFeat,CPU,FP32,XFeatCPUWeights},
     image::Union{AbstractMatrix{<:Real},ImageTensor},
 )
     img_whcb = _to_whcb_f32(image)
@@ -144,9 +178,19 @@ function extract(
     end
 end
 
+function extract(
+    extractor::PreparedModel{XFeat,CUDABackend,P,W},
+    image::Union{AbstractMatrix{<:Real},ImageTensor},
+) where {P<:AbstractPrecision,W}
+    ext = _cuda_ext()
+    ext === nothing && error("CUDA extension not loaded.")
+    img_whcb = _to_whcb_f32(image)
+    return Base.invokelatest(ext.extract_xfeat_cuda, extractor, img_whcb)
+end
+
 function extract!(
     ws::XFeatCPUWorkspace,
-    extractor::PreparedModel{XFeat,CPU,FP32,XFeatWeights},
+    extractor::PreparedModel{XFeat,CPU,FP32,XFeatCPUWeights},
     image::Union{AbstractMatrix{<:Real},ImageTensor},
 )
     img_whcb = _to_whcb_f32(image)
@@ -161,10 +205,21 @@ function extract!(
     end
 end
 
+function extract!(
+    ws::AbstractWorkspace,
+    extractor::PreparedModel{XFeat,CUDABackend,P,W},
+    image::Union{AbstractMatrix{<:Real},ImageTensor},
+) where {P<:AbstractPrecision,W}
+    ext = _cuda_ext()
+    ext === nothing && error("CUDA extension not loaded.")
+    img_whcb = _to_whcb_f32(image)
+    return Base.invokelatest(ext.extract_xfeat_cuda!, ws, extractor, img_whcb)
+end
+
 function match_features(
     matcher::MutualNearestNeighbors,
-    features_a::Features{XFeatDescriptor},
-    features_b::Features{XFeatDescriptor},
+    features_a::Features{XFeatDescriptor,Matrix{Float32},Vector{Float32},Matrix{Float32}},
+    features_b::Features{XFeatDescriptor,Matrix{Float32},Vector{Float32},Matrix{Float32}},
 )::SparseMatches{Vector{Int32},Vector{Float32}}
     m = size(features_a.descriptors, 2)
     n = size(features_b.descriptors, 2)
@@ -188,8 +243,18 @@ function match_features(
     return SparseMatches(idx_a, idx_b, scores)
 end
 
+function match_features(
+    matcher::MutualNearestNeighbors,
+    features_a::Features{XFeatDescriptor},
+    features_b::Features{XFeatDescriptor},
+)
+    ext = _cuda_ext()
+    ext !== nothing && return Base.invokelatest(ext.match_features_cuda, matcher, features_a, features_b)
+    return match_features(matcher, to_host(features_a), to_host(features_b))
+end
+
 function match_images(
-    extractor::PreparedModel{XFeat,CPU,FP32,XFeatWeights},
+    extractor::PreparedModel{XFeat,CPU,FP32,XFeatCPUWeights},
     image_a::Union{AbstractMatrix{<:Real},ImageTensor},
     image_b::Union{AbstractMatrix{<:Real},ImageTensor},
 )::CoordinateMatches{Matrix{Float32},Vector{Float32}}
@@ -208,4 +273,16 @@ function match_images(
         pts_b[2, i] = fb.keypoints[2, ib]
     end
     return CoordinateMatches(pts_a, pts_b, m.scores)
+end
+
+function match_images(
+    extractor::PreparedModel{XFeat,CUDABackend,P,W},
+    image_a::Union{AbstractMatrix{<:Real},ImageTensor},
+    image_b::Union{AbstractMatrix{<:Real},ImageTensor},
+) where {P<:AbstractPrecision,W}
+    ext = _cuda_ext()
+    ext === nothing && error("CUDA extension not loaded.")
+    img_a = _to_whcb_f32(image_a)
+    img_b = _to_whcb_f32(image_b)
+    return Base.invokelatest(ext.match_images_xfeat_cuda, extractor, img_a, img_b)
 end

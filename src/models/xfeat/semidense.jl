@@ -1,16 +1,37 @@
 function prepare(
     spec::XFeatStar;
-    context::InferenceContext{CPU,FP32} = InferenceContext(),
+    context::InferenceContext = InferenceContext(),
     checkpoint_path::Union{Nothing,AbstractString} = nothing,
+)
+    return _prepare_xfeatstar(spec, context, checkpoint_path)
+end
+
+function _prepare_xfeatstar(
+    spec::XFeatStar,
+    context::InferenceContext{CPU,FP32},
+    checkpoint_path::Union{Nothing,AbstractString},
 )
     ckpt = checkpoint_info(:xfeat)
     resolved = resolve_checkpoint(ckpt; path = checkpoint_path, verify_hash = true)
     weights = load_xfeat_weights(resolved)
-    return PreparedModel{XFeatStar,CPU,FP32,XFeatWeights}(spec, context, weights)
+    return PreparedModel{XFeatStar,CPU,FP32,XFeatCPUWeights}(spec, context, weights)
+end
+
+function _prepare_xfeatstar(
+    spec::XFeatStar,
+    context::InferenceContext{CUDABackend,P},
+    checkpoint_path::Union{Nothing,AbstractString},
+) where {P<:AbstractPrecision}
+    ext = _cuda_ext()
+    ext === nothing && error("CUDA extension not loaded. Run `using CUDA, cuDNN` to prepare XFeatStar on CUDABackend.")
+    ckpt = checkpoint_info(:xfeat)
+    resolved = resolve_checkpoint(ckpt; path = checkpoint_path, verify_hash = true)
+    cpu_weights = load_xfeat_weights(resolved)
+    return Base.invokelatest(ext.prepare_xfeatstar_cuda, spec, context, cpu_weights)
 end
 
 function _xfeat_dense_single_scale(
-    weights::XFeatWeights,
+    weights::XFeatCPUWeights,
     img_whcb::Array{Float32,4},
     top_k::Int,
     outer_scale::Float64,
@@ -68,7 +89,7 @@ function _xfeat_dense_single_scale(
 end
 
 function _xfeat_dense_extract(
-    weights::XFeatWeights,
+    weights::XFeatCPUWeights,
     img_whcb::Array{Float32,4},
     top_k::Int,
     multiscale::Bool,
@@ -84,7 +105,7 @@ function _xfeat_dense_extract(
 end
 
 function _fine_refine(
-    weights::XFeatWeights,
+    weights::XFeatCPUWeights,
     kpts_a::Matrix{Float32},
     descs_a::Matrix{Float32},
     scales_a::Vector{Float32},
@@ -186,7 +207,7 @@ function _fine_refine(
 end
 
 function match_images(
-    matcher::PreparedModel{XFeatStar,CPU,FP32,XFeatWeights},
+    matcher::PreparedModel{XFeatStar,CPU,FP32,XFeatCPUWeights},
     image_a::Union{AbstractMatrix{<:Real},ImageTensor},
     image_b::Union{AbstractMatrix{<:Real},ImageTensor},
 )::CoordinateMatches{Matrix{Float32},Vector{Float32}}
@@ -227,4 +248,16 @@ function match_images(
         n_matches,
         matcher.spec.confidence_threshold,
     )
+end
+
+function match_images(
+    matcher::PreparedModel{XFeatStar,CUDABackend,P,W},
+    image_a::Union{AbstractMatrix{<:Real},ImageTensor},
+    image_b::Union{AbstractMatrix{<:Real},ImageTensor},
+) where {P<:AbstractPrecision,W}
+    ext = _cuda_ext()
+    ext === nothing && error("CUDA extension not loaded.")
+    img_a = _to_whcb_f32(image_a)
+    img_b = _to_whcb_f32(image_b)
+    return Base.invokelatest(ext.match_images_xfeatstar_cuda, matcher, img_a, img_b)
 end

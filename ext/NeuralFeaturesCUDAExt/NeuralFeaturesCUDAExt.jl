@@ -6,5 +6,9 @@ using LinearAlgebra: LinearAlgebra
 using NeuralFeatures: NeuralFeatures
 
 include("execution.jl")
+include("convolution.jl")
+include("spatial.jl")
+include("selection.jl")
+include("xfeat.jl")
 
 end
