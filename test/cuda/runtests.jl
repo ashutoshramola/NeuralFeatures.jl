@@ -126,6 +126,56 @@ end
             @test size(fa.descriptors) == (64, 0)
         end
 
+        @testset "Case 4: MixedPrecision (FP16/FP32 Tensor Cores) & Zero-H2D CuArray Input" begin
+            img_a = st.read_tensor(sf, "case2_img_a")::Array{Float32,4}
+            img_b = st.read_tensor(sf, "case2_img_b")::Array{Float32,4}
+            it_a_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img_a), :WHCB)
+            it_b_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img_b), :WHCB)
+
+            # Device-resident FP32 input must match host input bit-for-bit
+            ws_fp32 = NeuralFeatures.workspace(xf; height = size(img_a, 2), width = size(img_a, 1), batch = 1)
+            fa_host_in = NeuralFeatures.to_host(NeuralFeatures.extract!(ws_fp32, xf, NeuralFeatures.ImageTensor(img_a, :WHCB)))
+            fa_dev_in = NeuralFeatures.to_host(NeuralFeatures.extract!(ws_fp32, xf, it_a_dev))
+            @test fa_dev_in.keypoints == fa_host_in.keypoints
+            @test fa_dev_in.scores == fa_host_in.scores
+            @test fa_dev_in.descriptors == fa_host_in.descriptors
+
+            # MixedPrecision(FP16(), FP32()) Tensor Core path
+            ctx_mp = NeuralFeatures.InferenceContext(
+                NeuralFeatures.CUDABackend(; device = 0);
+                precision = NeuralFeatures.MixedPrecision(NeuralFeatures.FP16(), NeuralFeatures.FP32()),
+            )
+            xf_mp = prepare(NeuralFeatures.XFeat(); context = ctx_mp, checkpoint_path = ckpt_path)
+            xfs_mp = prepare(NeuralFeatures.XFeatStar(); context = ctx_mp, checkpoint_path = ckpt_path)
+            ws_mp = NeuralFeatures.workspace(xf_mp; height = size(img_a, 2), width = size(img_a, 1), batch = 1)
+
+            fa_mp_dev = NeuralFeatures.extract!(ws_mp, xf_mp, it_a_dev)
+            @test fa_mp_dev.keypoints isa CUDA.CuMatrix{Float32}
+            fa_mp = NeuralFeatures.to_host(fa_mp_dev)
+            @test size(fa_mp.keypoints, 2) > 0
+
+            # FP16 descriptors and keypoints match FP32 reference strongly under MNN
+            cross_m = NeuralFeatures.to_host(
+                match_features(NeuralFeatures.MutualNearestNeighbors(; min_score = 0.90f0), fa_mp, fa_host_in),
+            )
+            @test length(cross_m.indices_a) >= round(Int, 0.85 * size(fa_host_in.keypoints, 2))
+            @test sum(cross_m.scores) / length(cross_m.scores) > 0.99f0
+
+            # End-to-end CUDA XFeat and XFeat* with device-resident MixedPrecision inputs
+            m_sp_mp = NeuralFeatures.to_host(match_images(xf_mp, it_a_dev, it_b_dev))
+            @test size(m_sp_mp.keypoints_a, 2) > 0
+            star_mp = NeuralFeatures.to_host(match_images(xfs_mp, it_a_dev, it_b_dev))
+            @test size(star_mp.keypoints_a, 2) > 0
+            @test all(>(0.25f0), star_mp.scores)
+
+            # Unsupported precision should throw a clear ArgumentError
+            ctx_bad = NeuralFeatures.InferenceContext(
+                NeuralFeatures.CUDABackend(; device = 0);
+                precision = NeuralFeatures.MixedPrecision(NeuralFeatures.FP32(), NeuralFeatures.FP32()),
+            )
+            @test_throws ArgumentError prepare(NeuralFeatures.XFeat(); context = ctx_bad, checkpoint_path = ckpt_path)
+        end
+
         sf = nothing
         GC.gc()
     end

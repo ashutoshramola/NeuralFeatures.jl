@@ -1,11 +1,16 @@
 _cuda_empty_selection() = (CUDA.CuVector{Int32}(undef, 0), CUDA.CuVector{Int32}(undef, 0),
                            CUDA.CuVector{Float32}(undef, 0))
 
-function _cuda_compaction_offsets(mask::CUDA.CuVector{Int32})
-    offsets = CUDA.cumsum(mask)
-    # Exact-size results need one device-to-host transfer, of the last scan entry.
+function _cuda_compaction_offsets!(offsets::CUDA.DenseCuVector{Int32}, mask::CUDA.DenseCuVector{Int32})
+    CUDA.cumsum!(offsets, mask)
     last = length(mask)
     count = Int(only(Array(view(offsets, last:last))))
+    return count
+end
+
+function _cuda_compaction_offsets(mask::CUDA.CuVector{Int32})
+    offsets = CUDA.CuVector{Int32}(undef, length(mask))
+    count = _cuda_compaction_offsets!(offsets, mask)
     return offsets, count
 end
 
@@ -37,10 +42,47 @@ function _cuda_nms_scatter_kernel!(xs, ys, probs, mask, offsets, heat, bi::Int)
             j = offsets[i]
             xs[j] = Int32(col)
             ys[j] = Int32(row)
-            probs[j] = heat[col + 1, row + 1, 1, bi]
+            if probs !== nothing
+                probs[j] = heat[col + 1, row + 1, 1, bi]
+            end
         end
     end
     return nothing
+end
+
+function cuda_nms_5x5_ws!(xs_buf::CUDA.CuVector{Int32}, ys_buf::CUDA.CuVector{Int32},
+                          probs_buf::Union{Nothing,CUDA.CuVector{Float32}},
+                          mask_buf::CUDA.CuVector{Int32}, offsets_buf::CUDA.CuVector{Int32},
+                          heatmap::CUDA.CuArray{Float32,4}, pool_buf::CUDA.CuArray{Float32,4},
+                          batch_idx::Int; threshold::Float32=0.05f0, suppress_origin::Bool=true)::Int
+    W, H, C, B = size(heatmap)
+    C == 1 || throw(DimensionMismatch("NMS requires a single heatmap channel"))
+    1 <= batch_idx <= B || throw(ArgumentError("NMS batch index is out of bounds"))
+    single_batch = size(pool_buf) == (W, H, 1, 1)
+    single_batch || size(pool_buf) == size(heatmap) || throw(DimensionMismatch("incorrect NMS pool buffer shape"))
+    pool_buf === heatmap && throw(ArgumentError("NMS pooling buffer must be separate from the heatmap"))
+    total = W * H
+    total == 0 && return 0
+    total <= typemax(Int32) || throw(ArgumentError("heatmap has too many pixels for Int32 compaction"))
+    length(mask_buf) >= total || throw(DimensionMismatch("NMS mask buffer too small"))
+    length(offsets_buf) >= total || throw(DimensionMismatch("NMS offsets buffer too small"))
+    length(xs_buf) >= total || throw(DimensionMismatch("NMS xs buffer too small"))
+    length(ys_buf) >= total || throw(DimensionMismatch("NMS ys buffer too small"))
+    (probs_buf === nothing || length(probs_buf) >= total) || throw(DimensionMismatch("NMS probs buffer too small"))
+    pooled_batch = single_batch ? 1 : batch_idx
+
+    mask = view(mask_buf, 1:total)
+    offsets = view(offsets_buf, 1:total)
+    threads = _CUDA_OPERATOR_THREADS
+    blocks = cld(total, threads)
+    CUDA.@cuda threads=threads blocks=blocks _cuda_nms_mask_kernel!(mask, pool_buf, heatmap, batch_idx, pooled_batch, threshold, suppress_origin)
+    count = _cuda_compaction_offsets!(offsets, mask)
+    count == 0 && return 0
+    xs = view(xs_buf, 1:count)
+    ys = view(ys_buf, 1:count)
+    probs = probs_buf === nothing ? nothing : view(probs_buf, 1:count)
+    CUDA.@cuda threads=threads blocks=blocks _cuda_nms_scatter_kernel!(xs, ys, probs, mask, offsets, heatmap, batch_idx)
+    return count
 end
 
 function cuda_nms_5x5!(heatmap::CUDA.CuArray{Float32,4}, pool_buf::CUDA.CuArray{Float32,4},
@@ -93,18 +135,68 @@ function _cuda_topk_indices_kernel!(indices, keys)
     return nothing
 end
 
-function cuda_topk_desc(scores::CUDA.CuVector{Float32}, k::Int)
+function cuda_topk_desc!(order_buf::CUDA.CuVector{Int32}, keys_buf::CUDA.CuVector{UInt64},
+                         scores::CUDA.DenseCuVector{Float32}, k::Int; n::Int = length(scores))::Int
+    k >= 0 || throw(ArgumentError("top-k count must be nonnegative"))
+    0 <= n <= length(scores) || throw(ArgumentError("top-k input length out of bounds"))
+    m = min(k, n)
+    m == 0 && return 0
+    n <= typemax(Int32) || throw(ArgumentError("too many scores for Int32 indices"))
+    length(keys_buf) >= n || throw(DimensionMismatch("top-k keys buffer too small"))
+    length(order_buf) >= m || throw(DimensionMismatch("top-k order buffer too small"))
+    keys = view(keys_buf, 1:n)
+    scores_n = view(scores, 1:n)
+    threads = _CUDA_OPERATOR_THREADS
+    CUDA.@cuda threads=threads blocks=cld(n, threads) _cuda_topk_keys_kernel!(keys, scores_n)
+    CUDA.sort!(keys; rev=true)
+    indices = view(order_buf, 1:m)
+    CUDA.@cuda threads=threads blocks=cld(m, threads) _cuda_topk_indices_kernel!(indices, keys)
+    return m
+end
+
+function _cuda_count_positive_ordered_kernel!(out, scores, order, n_top::Int)
+    thread = Int(CUDA.threadIdx().x)
+    local_count = Int32(0)
+    @inbounds for i in thread:_CUDA_OPERATOR_THREADS:n_top
+        if scores[Int(order[i])] > 0.0f0
+            local_count += Int32(1)
+        end
+    end
+    shared = CUDA.CuStaticSharedArray(Int32, _CUDA_OPERATOR_THREADS)
+    @inbounds shared[thread] = local_count
+    CUDA.sync_threads()
+    step = _CUDA_OPERATOR_THREADS ÷ 2
+    while step > 0
+        if thread <= step
+            @inbounds shared[thread] += shared[thread + step]
+        end
+        CUDA.sync_threads()
+        step ÷= 2
+    end
+    if thread == 1
+        @inbounds out[1] = shared[1]
+    end
+    return nothing
+end
+
+function cuda_count_positive_ordered(cnt_buf::CUDA.CuVector{Int32},
+                                     scores::CUDA.DenseCuVector{Float32},
+                                     order::CUDA.DenseCuVector{Int32},
+                                     n_top::Int)::Int
+    n_top == 0 && return 0
+    CUDA.@cuda threads=_CUDA_OPERATOR_THREADS blocks=1 _cuda_count_positive_ordered_kernel!(cnt_buf, scores, order, n_top)
+    return Int(only(Array(cnt_buf)))
+end
+
+function cuda_topk_desc(scores::CUDA.DenseCuVector{Float32}, k::Int)
     k >= 0 || throw(ArgumentError("top-k count must be nonnegative"))
     n = length(scores)
     m = min(k, n)
     m == 0 && return CUDA.CuVector{Int32}(undef, 0)
     n <= typemax(Int32) || throw(ArgumentError("too many scores for Int32 indices"))
     keys = CUDA.CuVector{UInt64}(undef, n)
-    threads = _CUDA_OPERATOR_THREADS
-    CUDA.@cuda threads=threads blocks=cld(n, threads) _cuda_topk_keys_kernel!(keys, scores)
-    CUDA.sort!(keys; rev=true)
     indices = CUDA.CuVector{Int32}(undef, m)
-    CUDA.@cuda threads=threads blocks=cld(m, threads) _cuda_topk_indices_kernel!(indices, keys)
+    cuda_topk_desc!(indices, keys, scores, k; n)
     return indices
 end
 

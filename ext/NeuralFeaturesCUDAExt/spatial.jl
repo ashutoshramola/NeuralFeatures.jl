@@ -19,6 +19,32 @@ end
 
 @inline _cuda_lerp(a::Float32, b::Float32, t::Float32) = t == 0.0f0 ? a : (1.0f0 - t) * a + t * b
 
+function _cuda_cast_kernel!(out, x)
+    i = _cuda_operator_index()
+    if i <= length(out)
+        @inbounds out[i] = eltype(out)(x[i])
+    end
+    return nothing
+end
+
+function cuda_cast!(out::CUDA.CuArray{Tout,N}, x::CUDA.CuArray{Tin,N}) where {
+    Tout<:Union{Float32,Float16},
+    Tin<:Union{Float32,Float16},
+    N,
+}
+    size(out) == size(x) || throw(DimensionMismatch("cast requires identical shapes"))
+    if Tout === Tin && out === x
+        return out
+    elseif Tout === Tin
+        copyto!(out, x)
+        return out
+    end
+    isempty(out) && return out
+    threads = _CUDA_OPERATOR_THREADS
+    CUDA.@cuda threads=threads blocks=cld(length(out), threads) _cuda_cast_kernel!(out, x)
+    return out
+end
+
 function _cuda_resize_bilinear_kernel!(out, x, scale_x, scale_y)
     i = _cuda_operator_index()
     if i <= length(out)
@@ -27,16 +53,17 @@ function _cuda_resize_bilinear_kernel!(out, x, scale_x, scale_y)
         x0, x1, tx = _cuda_resize_axis(ox, size(x, 1), Wout, scale_x)
         y0, y1, ty = _cuda_resize_axis(oy, size(x, 2), Hout, scale_y)
         @inbounds begin
-            lo = _cuda_lerp(x[x0, y0, c, bi], x[x1, y0, c, bi], tx)
-            hi = _cuda_lerp(x[x0, y1, c, bi], x[x1, y1, c, bi], tx)
-            out[i] = _cuda_lerp(lo, hi, ty)
+            lo = _cuda_lerp(Float32(x[x0, y0, c, bi]), Float32(x[x1, y0, c, bi]), tx)
+            hi = _cuda_lerp(Float32(x[x0, y1, c, bi]), Float32(x[x1, y1, c, bi]), tx)
+            out[i] = eltype(out)(_cuda_lerp(lo, hi, ty))
         end
     end
     return nothing
 end
 
-function cuda_resize_bilinear!(out::CUDA.CuArray{Float32,4}, x::CUDA.CuArray{Float32,4};
-                               scale_x::Union{Nothing,Float32}=nothing, scale_y::Union{Nothing,Float32}=nothing)
+function cuda_resize_bilinear!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{T,4};
+                               scale_x::Union{Nothing,Float32}=nothing,
+                               scale_y::Union{Nothing,Float32}=nothing) where {T<:Union{Float32,Float16}}
     Win, Hin, C, B = size(x)
     Wout, Hout, Cout, Bout = size(out)
     (C, B) == (Cout, Bout) || throw(DimensionMismatch("resize must preserve channels and batch"))
@@ -127,14 +154,14 @@ function _cuda_avgpool4_kernel!(out, x)
         ox, oy, c, bi = _cuda_spatial_index(i, W, H, C)
         total = 0.0f0
         @inbounds for dy in 1:4, dx in 1:4
-            total += x[4 * ox + dx, 4 * oy + dy, c, bi]
+            total += Float32(x[4 * ox + dx, 4 * oy + dy, c, bi])
         end
-        @inbounds out[i] = total / 16.0f0
+        @inbounds out[i] = eltype(out)(total / 16.0f0)
     end
     return nothing
 end
 
-function cuda_avgpool2d_4x4_s4!(out::CUDA.CuArray{Float32,4}, x::CUDA.CuArray{Float32,4})
+function cuda_avgpool2d_4x4_s4!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{T,4}) where {T<:Union{Float32,Float16}}
     W, H, C, B = size(x)
     size(out) == (W ÷ 4, H ÷ 4, C, B) || throw(DimensionMismatch("incorrect 4×4 average pool output shape"))
     isempty(out) && return out
@@ -147,14 +174,14 @@ function _cuda_add_kernel!(out, a, b, c)
     i = _cuda_operator_index()
     if i <= length(out)
         @inbounds begin
-            v = a[i] + b[i]
-            out[i] = c === nothing ? v : v + c[i]
+            v = Float32(a[i]) + Float32(b[i])
+            out[i] = eltype(out)(c === nothing ? v : v + Float32(c[i]))
         end
     end
     return nothing
 end
 
-function cuda_add!(out::CUDA.CuArray{Float32,4}, a::CUDA.CuArray{Float32,4}, b::CUDA.CuArray{Float32,4})
+function cuda_add!(out::CUDA.CuArray{T,4}, a::CUDA.CuArray{T,4}, b::CUDA.CuArray{T,4}) where {T<:Union{Float32,Float16}}
     size(out) == size(a) == size(b) || throw(DimensionMismatch("add requires identical shapes"))
     isempty(out) && return out
     threads = _CUDA_OPERATOR_THREADS
@@ -162,8 +189,8 @@ function cuda_add!(out::CUDA.CuArray{Float32,4}, a::CUDA.CuArray{Float32,4}, b::
     return out
 end
 
-function cuda_add3!(out::CUDA.CuArray{Float32,4}, a::CUDA.CuArray{Float32,4},
-                    b::CUDA.CuArray{Float32,4}, c::CUDA.CuArray{Float32,4})
+function cuda_add3!(out::CUDA.CuArray{T,4}, a::CUDA.CuArray{T,4},
+                    b::CUDA.CuArray{T,4}, c::CUDA.CuArray{T,4}) where {T<:Union{Float32,Float16}}
     size(out) == size(a) == size(b) == size(c) || throw(DimensionMismatch("add requires identical shapes"))
     isempty(out) && return out
     threads = _CUDA_OPERATOR_THREADS
@@ -229,7 +256,7 @@ function _cuda_l2_cols_kernel!(out, x, eps::Float32)
     return nothing
 end
 
-function cuda_l2_normalize_cols!(out::CUDA.CuMatrix{Float32}, x::CUDA.CuMatrix{Float32}; eps::Float32=1.0f-12)
+function cuda_l2_normalize_cols!(out::CUDA.DenseCuMatrix{Float32}, x::CUDA.DenseCuMatrix{Float32}; eps::Float32=1.0f-12)
     size(out) == size(x) || throw(DimensionMismatch("L2 normalization requires identical shapes"))
     isempty(out) && return out
     threads = _CUDA_OPERATOR_THREADS
@@ -249,7 +276,7 @@ function _cuda_unshuffle_kernel!(out, x)
     return nothing
 end
 
-function cuda_pixel_unshuffle_8x8!(out::CUDA.CuArray{Float32,4}, x::CUDA.CuArray{Float32,4})
+function cuda_pixel_unshuffle_8x8!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{T,4}) where {T<:Union{Float32,Float16}}
     W, H, C, B = size(x)
     C == 1 && W % 8 == H % 8 == 0 || throw(DimensionMismatch("unshuffle requires one channel and spatial sizes divisible by 8"))
     size(out) == (W ÷ 8, H ÷ 8, 64, B) || throw(DimensionMismatch("incorrect unshuffle output shape"))
@@ -364,16 +391,16 @@ function _cuda_grid_sample_kernel!(out, x, grid, bi::Int, mode::Val{M}) where {M
     return nothing
 end
 
-function _cuda_launch_grid_sample!(out::CUDA.CuMatrix{Float32}, x::CUDA.CuArray{Float32,4},
-                                    grid::CUDA.CuMatrix{Float32}, bi::Int, mode::Val{M}) where {M}
+function _cuda_launch_grid_sample!(out::CUDA.DenseCuMatrix{Float32}, x::CUDA.CuArray{Float32,4},
+                                    grid::CUDA.DenseCuMatrix{Float32}, bi::Int, mode::Val{M}) where {M}
     isempty(out) && return out
     threads = _CUDA_OPERATOR_THREADS
     CUDA.@cuda threads=threads blocks=cld(size(grid, 2), threads) _cuda_grid_sample_kernel!(out, x, grid, bi, mode)
     return out
 end
 
-function cuda_grid_sample_2d!(out::CUDA.CuMatrix{Float32}, x::CUDA.CuArray{Float32,4},
-                              grid::CUDA.CuMatrix{Float32}, batch_idx::Int; mode::Symbol=:bilinear)
+function cuda_grid_sample_2d!(out::CUDA.DenseCuMatrix{Float32}, x::CUDA.CuArray{Float32,4},
+                              grid::CUDA.DenseCuMatrix{Float32}, batch_idx::Int; mode::Symbol=:bilinear)
     size(grid, 1) == 2 || throw(DimensionMismatch("sample grid must have two coordinate rows"))
     size(out) == (size(x, 3), size(grid, 2)) || throw(DimensionMismatch("incorrect grid sample output shape"))
     1 <= batch_idx <= size(x, 4) || throw(ArgumentError("sample batch index is out of bounds"))

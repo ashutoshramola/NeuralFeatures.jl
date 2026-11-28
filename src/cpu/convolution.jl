@@ -149,6 +149,277 @@ function _conv2d_tiled!(out::Array{Float32,4}, x::Array{Float32,4}, w::Array{Flo
     return out
 end
 
+# Bootstrap sticky workers with @threads :static once, then hand them new chunks
+# through reusable events. The slots keep each argument concrete for inference.
+mutable struct _CPUStaticRows{F,R<:Tuple,A<:Tuple}
+    const run::F
+    const slots::R
+    const idle::A
+    const lock::ReentrantLock
+    const done::Base.Event
+    const pending::Threads.Atomic{Int}
+    wake::Vector{Base.Event}
+    errors::Vector{Any}
+    items::Int
+    lanes::Int
+end
+
+_CPUStaticRows(run::F, slots::R) where {F,R<:Tuple} =
+    _CPUStaticRows(run, slots, map(getindex, slots), ReentrantLock(), Base.Event(true),
+                   Threads.Atomic{Int}(0), Base.Event[], Any[], 0, 0)
+
+const _CPU_EMPTY_IMAGE = Array{Float32,4}(undef, 0, 0, 0, 0)
+
+@inline function _cpu_run_lane!(team::_CPUStaticRows, lane::Int)
+    width, extra = divrem(team.items, team.lanes)
+    lo = (lane - 1) * width + min(lane - 1, extra) + 1
+    hi = lane * width + min(lane, extra)
+    team.run(lo, hi, map(getindex, team.slots)...)
+    return nothing
+end
+
+function _cpu_row_worker!(team::_CPUStaticRows, lane::Int)
+    wake = team.wake[lane]
+    while true
+        wait(wake)
+        try
+            _cpu_run_lane!(team, lane)
+        catch err
+            team.errors[lane] = err
+        finally
+            Threads.atomic_add!(team.pending, -1) == 1 && notify(team.done)
+        end
+    end
+end
+
+function _cpu_pin_row_worker!(team::_CPUStaticRows, lane::Int)
+    # Task is sticky by default and schedule pins it to this bootstrap thread.
+    lane == 1 || schedule(Task(() -> _cpu_row_worker!(team, lane)))
+    return nothing
+end
+
+@noinline function _cpu_start_rows!(team::_CPUStaticRows)
+    ccall(:jl_in_threaded_region, Cint, ()) == 0 || return false
+    lanes = Threads.threadpoolsize()
+    team.wake = [Base.Event(true) for _ in 1:lanes]
+    team.errors = Any[nothing for _ in 1:lanes]
+    try
+        Threads.@threads :static for lane in 1:lanes
+            _cpu_pin_row_worker!(team, lane)
+        end
+    catch err
+        # An unrelated @threads loop can start between the check and bootstrap.
+        err isa ErrorException || rethrow()
+        message = err.msg
+        message isa String && message == "`@threads :static` cannot be used concurrently or nested" || rethrow()
+        empty!(team.wake)
+        return false
+    end
+    return true
+end
+
+@inline _cpu_store_slots!(slots::Tuple, args::Tuple) = map((slot, arg) -> (slot[] = arg; nothing), slots, args)
+
+function _cpu_rows!(team::_CPUStaticRows, items::Int, parallel::Bool, args::Vararg{Any,N}) where {N}
+    items == 0 && return nothing
+    if !parallel || items == 1 || Threads.threadpoolsize() == 1 || !trylock(team.lock)
+        team.run(1, items, args...)
+        return nothing
+    end
+    try
+        if isempty(team.wake) && !_cpu_start_rows!(team)
+            team.run(1, items, args...)
+            return nothing
+        end
+        team.items = items
+        team.lanes = min(items, length(team.wake))
+        _cpu_store_slots!(team.slots, args)
+        team.pending[] = team.lanes - 1
+        for lane in 2:team.lanes
+            notify(team.wake[lane])
+        end
+        failure = nothing
+        try
+            _cpu_run_lane!(team, 1)
+        finally
+            wait(team.done)
+            _cpu_store_slots!(team.slots, team.idle)
+            for lane in 2:team.lanes
+                failure === nothing && (failure = team.errors[lane])
+                team.errors[lane] = nothing
+            end
+        end
+        failure === nothing || throw(failure)
+    finally
+        unlock(team.lock)
+    end
+    return nothing
+end
+
+@inline function _conv3_border(x::Array{Float32,4}, w::Array{Float32,4}, ix::Int, iy::Int, co::Int, bi::Int)
+    W, H, Cin, _ = size(x)
+    acc = 0.0f0
+    @inbounds for ci in 1:Cin, ky in 1:3, kx in 1:3
+        xx, yy = ix + kx - 2, iy + ky - 2
+        v = 1 <= xx <= W && 1 <= yy <= H ? x[xx, yy, ci, bi] : 0.0f0
+        acc += v * w[kx, ky, ci, co]
+    end
+    return acc
+end
+
+function _conv3_row_padded!(out::Array{Float32,4}, x::Array{Float32,4}, w::Array{Float32,4},
+                            b::Union{Nothing,Vector{Float32}}, oy::Int, iy::Int, bi::Int, relu::Bool,
+                            ::Val{S}, ::Val{Above}, ::Val{Below}) where {S,Above,Below}
+    W, _, Cin, _ = size(x)
+    Wout, _, Cout, _ = size(out)
+    interior_end = min(Wout, fld(W - 2, S) + 1)
+    @inbounds for co in 1:Cout
+        bias = b === nothing ? 0.0f0 : b[co]
+        if interior_end >= 2
+            v = _conv3_border(x, w, 1, iy, co, bi)
+            out[1, oy, co, bi] = _conv_activate(b === nothing ? v : v + bias, relu)
+            for ox in (interior_end + 1):Wout
+                v = _conv3_border(x, w, (ox - 1) * S + 1, iy, co, bi)
+                out[ox, oy, co, bi] = _conv_activate(b === nothing ? v : v + bias, relu)
+            end
+            for ox in 2:interior_end
+                out[ox, oy, co, bi] = 0.0f0
+            end
+            for ci in 1:Cin
+                a1, a2, a3 = w[1, 1, ci, co], w[2, 1, ci, co], w[3, 1, ci, co]
+                b1, b2, b3 = w[1, 2, ci, co], w[2, 2, ci, co], w[3, 2, ci, co]
+                c1, c2, c3 = w[1, 3, ci, co], w[2, 3, ci, co], w[3, 3, ci, co]
+                @simd ivdep for ox in 2:interior_end
+                    ix = (ox - 1) * S + 1
+                    v = out[ox, oy, co, bi]
+                    v += (Above ? x[ix - 1, iy - 1, ci, bi] : 0.0f0) * a1
+                    v += (Above ? x[ix,     iy - 1, ci, bi] : 0.0f0) * a2
+                    v += (Above ? x[ix + 1, iy - 1, ci, bi] : 0.0f0) * a3
+                    v += x[ix - 1, iy,     ci, bi] * b1
+                    v += x[ix,     iy,     ci, bi] * b2
+                    v += x[ix + 1, iy,     ci, bi] * b3
+                    v += (Below ? x[ix - 1, iy + 1, ci, bi] : 0.0f0) * c1
+                    v += (Below ? x[ix,     iy + 1, ci, bi] : 0.0f0) * c2
+                    v += (Below ? x[ix + 1, iy + 1, ci, bi] : 0.0f0) * c3
+                    out[ox, oy, co, bi] = v
+                end
+            end
+            if b !== nothing || relu
+                @simd for ox in 2:interior_end
+                    v = out[ox, oy, co, bi]
+                    out[ox, oy, co, bi] = _conv_activate(b === nothing ? v : v + bias, relu)
+                end
+            end
+        else
+            for ox in 1:Wout
+                v = _conv3_border(x, w, (ox - 1) * S + 1, iy, co, bi)
+                out[ox, oy, co, bi] = _conv_activate(b === nothing ? v : v + bias, relu)
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _conv3_row!(out::Array{Float32,4}, x::Array{Float32,4}, w::Array{Float32,4},
+                             b::Union{Nothing,Vector{Float32}}, oy::Int, bi::Int, relu::Bool, stride::Val{S}) where {S}
+    iy = (oy - 1) * S + 1
+    H = size(x, 2)
+    if iy == 1
+        if H == 1
+            _conv3_row_padded!(out, x, w, b, oy, iy, bi, relu, stride, Val(false), Val(false))
+        else
+            _conv3_row_padded!(out, x, w, b, oy, iy, bi, relu, stride, Val(false), Val(true))
+        end
+    elseif iy == H
+        _conv3_row_padded!(out, x, w, b, oy, iy, bi, relu, stride, Val(true), Val(false))
+    else
+        _conv3_row_padded!(out, x, w, b, oy, iy, bi, relu, stride, Val(true), Val(true))
+    end
+    return nothing
+end
+
+function _conv3_stride2_row4!(out::Array{Float32,4}, x::Array{Float32,4}, w::Array{Float32,4},
+                              b::Union{Nothing,Vector{Float32}}, oy::Int, bi::Int, relu::Bool)
+    W, H, Cin, _ = size(x)
+    Wout, Hout, Cout, _ = size(out)
+    iy = 2 * oy - 1
+    interior_end = min(Wout, fld(W - 2, 2) + 1)
+    if !(1 < iy < H && interior_end >= 2)
+        return _conv3_row!(out, x, w, b, oy, bi, relu, Val(2))
+    end
+
+    # Four outputs share each strided input load while preserving the tap order.
+    @inbounds for first_channel in 1:4:Cout
+        dst = ntuple(j -> Wout * (oy - 1 + Hout * (first_channel + j - 2 + Cout * (bi - 1))), Val(4))
+        for co in first_channel:(first_channel + 3)
+            bias = b === nothing ? 0.0f0 : b[co]
+            v = _conv3_border(x, w, 1, iy, co, bi)
+            out[1, oy, co, bi] = _conv_activate(b === nothing ? v : v + bias, relu)
+            for ox in 2:interior_end
+                out[ox, oy, co, bi] = 0.0f0
+            end
+            for ox in (interior_end + 1):Wout
+                v = _conv3_border(x, w, 2 * ox - 1, iy, co, bi)
+                out[ox, oy, co, bi] = _conv_activate(b === nothing ? v : v + bias, relu)
+            end
+        end
+        for ci in 1:Cin
+            src = W * (iy - 2 + H * (ci - 1 + Cin * (bi - 1)))
+            weights = ntuple(Val(4)) do j
+                start = 9 * (ci - 1 + Cin * (first_channel + j - 2))
+                ntuple(t -> @inbounds(w[start + t]), Val(9))
+            end
+            @simd ivdep for ox in 2:interior_end
+                ix = src + 2 * (ox - 1)
+                Base.Cartesian.@nexprs 4 j -> (v_j = out[dst[j] + ox])
+                Base.Cartesian.@nexprs 9 t -> begin
+                    tap = x[ix + (t - 1) % 3 + ((t - 1) ÷ 3) * W]
+                    Base.Cartesian.@nexprs 4 j -> (v_j += tap * weights[j][t])
+                end
+                Base.Cartesian.@nexprs 4 j -> (out[dst[j] + ox] = v_j)
+            end
+        end
+        if b !== nothing || relu
+            for co in first_channel:(first_channel + 3)
+                bias = b === nothing ? 0.0f0 : b[co]
+                @simd for ox in 2:interior_end
+                    v = out[ox, oy, co, bi]
+                    out[ox, oy, co, bi] = _conv_activate(b === nothing ? v : v + bias, relu)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _conv3_rows!(lo::Int, hi::Int, out::Array{Float32,4}, x::Array{Float32,4}, w::Array{Float32,4},
+                      b::Union{Nothing,Vector{Float32}}, stride::Int, relu::Bool)
+    Hout = size(out, 2)
+    group_four = stride == 2 && size(out, 3) % 4 == 0
+    for row in lo:hi
+        bi, oy = divrem(row - 1, Hout)
+        if stride == 1
+            _conv3_row!(out, x, w, b, oy + 1, bi + 1, relu, Val(1))
+        elseif group_four
+            _conv3_stride2_row4!(out, x, w, b, oy + 1, bi + 1, relu)
+        else
+            _conv3_row!(out, x, w, b, oy + 1, bi + 1, relu, Val(2))
+        end
+    end
+    return nothing
+end
+
+const _CONV3_ROWS = _CPUStaticRows(_conv3_rows!,
+    (Ref(_CPU_EMPTY_IMAGE), Ref(_CPU_EMPTY_IMAGE), Ref(_CPU_EMPTY_IMAGE),
+     Ref{Union{Nothing,Vector{Float32}}}(nothing), Ref(1), Ref(false)))
+
+function _conv2d_3x3_direct!(out::Array{Float32,4}, x::Array{Float32,4}, w::Array{Float32,4},
+                             b::Union{Nothing,Vector{Float32}}, stride::Int, relu::Bool)
+    _cpu_rows!(_CONV3_ROWS, size(out, 2) * size(out, 4), length(out) * size(x, 3) >= 32_768,
+               out, x, w, b, stride, relu)
+    return out
+end
+
 function conv2d!(out::Array{Float32,4}, x::Array{Float32,4}, w::Array{Float32,4},
                  b::Union{Nothing,Vector{Float32}}, scratch::Vector{Float32};
                  stride::Tuple{Int,Int}=(1, 1), padding::Tuple{Int,Int}=(0, 0),
@@ -163,6 +434,9 @@ function conv2d!(out::Array{Float32,4}, x::Array{Float32,4}, w::Array{Float32,4}
     tile_positions > 0 || throw(ArgumentError("tile_positions must be positive"))
     if KW == KH == 1 && stride == (1, 1) && padding == (0, 0) && dilation == (1, 1)
         return _conv2d_pointwise!(out, x, w, b, relu)
+    end
+    if KW == KH == 3 && padding == (1, 1) && dilation == (1, 1) && (stride == (1, 1) || stride == (2, 2))
+        return _conv2d_3x3_direct!(out, x, w, b, stride[1], relu)
     end
     return _conv2d_tiled!(out, x, w, b, scratch, stride, padding, dilation, relu, tile_positions)
 end

@@ -10,9 +10,7 @@ function _to_whcb_f32(img::AbstractMatrix{<:Real})::Array{Float32,4}
     return out
 end
 
-function _to_whcb_f32(it::ImageTensor)::Array{Float32,4}
-    data = it.data
-    layout = it.layout
+function _to_whcb_f32_convert(data::AbstractArray, layout::Symbol)::Array{Float32,4}
     if layout === :HW
         h, w = size(data)
         out = Array{Float32,4}(undef, w, h, 1, 1)
@@ -57,6 +55,23 @@ function _to_whcb_f32(it::ImageTensor)::Array{Float32,4}
         return out
     end
 end
+
+@inline function _to_whcb_f32(it::ImageTensor)::Array{Float32,4}
+    data = it.data
+    if it.layout === :WHCB && data isa Array{Float32,4}
+        return data
+    end
+    return _to_whcb_f32_convert(data, it.layout)
+end
+
+@inline function _cuda_img_input(image::ImageTensor)
+    data = image.data
+    if image.layout === :WHCB && data isa AbstractArray{Float32,4} && !(data isa Array)
+        return data
+    end
+    return _to_whcb_f32(image)
+end
+@inline _cuda_img_input(image::AbstractMatrix{<:Real}) = _to_whcb_f32(image)
 
 function _channel_mean!(out::Array{Float32,4}, x::Array{Float32,4})
     w, h, c, b = size(x)

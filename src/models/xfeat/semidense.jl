@@ -257,7 +257,7 @@ function match_images(
 ) where {P<:AbstractPrecision,W}
     ext = _cuda_ext()
     ext === nothing && error("CUDA extension not loaded.")
-    img_a = _to_whcb_f32(image_a)
-    img_b = _to_whcb_f32(image_b)
+    img_a = _cuda_img_input(image_a)
+    img_b = _cuda_img_input(image_b)
     return Base.invokelatest(ext.match_images_xfeatstar_cuda, matcher, img_a, img_b)
 end

@@ -1,6 +1,6 @@
-struct XFeatCUDAConvLayer
-    weight::CUDA.CuArray{Float32,4}
-    bias4::CUDA.CuArray{Float32,4}
+struct XFeatCUDAConvLayer{T<:Union{Float32,Float16}}
+    weight::CUDA.CuArray{T,4}
+    bias4::CUDA.CuArray{T,4}
     stride::Tuple{Int,Int}
     padding::Tuple{Int,Int}
 end
@@ -10,45 +10,65 @@ struct XFeatCUDALinearLayer
     bias::CUDA.CuVector{Float32}
 end
 
-struct XFeatCUDAWeights
-    block1::NTuple{4,XFeatCUDAConvLayer}
-    skip1_weight::CUDA.CuArray{Float32,4}
-    skip1_bias4::CUDA.CuArray{Float32,4}
-    block2::NTuple{2,XFeatCUDAConvLayer}
-    block3::NTuple{3,XFeatCUDAConvLayer}
-    block4::NTuple{3,XFeatCUDAConvLayer}
-    block5::NTuple{4,XFeatCUDAConvLayer}
-    block_fusion::NTuple{3,XFeatCUDAConvLayer}
-    heatmap_head::NTuple{3,XFeatCUDAConvLayer}
-    keypoint_head::NTuple{4,XFeatCUDAConvLayer}
+struct XFeatCUDAWeights{T<:Union{Float32,Float16}}
+    block1::NTuple{4,XFeatCUDAConvLayer{T}}
+    skip1_weight::CUDA.CuArray{T,4}
+    skip1_bias4::CUDA.CuArray{T,4}
+    block2::NTuple{2,XFeatCUDAConvLayer{T}}
+    block3::NTuple{3,XFeatCUDAConvLayer{T}}
+    block4::NTuple{3,XFeatCUDAConvLayer{T}}
+    block5::NTuple{4,XFeatCUDAConvLayer{T}}
+    block_fusion::NTuple{3,XFeatCUDAConvLayer{T}}
+    heatmap_head::NTuple{3,XFeatCUDAConvLayer{T}}
+    keypoint_head::NTuple{4,XFeatCUDAConvLayer{T}}
     fine_matcher_hidden::NTuple{4,XFeatCUDALinearLayer}
     fine_matcher_out::XFeatCUDALinearLayer
     pedantic::Bool
 end
 
-function _to_cuda_conv(layer::NeuralFeatures.FoldedConvLayer)
+function _to_cuda_conv(layer::NeuralFeatures.FoldedConvLayer, ::Type{T}) where {T<:Union{Float32,Float16}}
     cout = length(layer.bias)
-    b4 = CUDA.CuArray(reshape(layer.bias, 1, 1, cout, 1))
-    return XFeatCUDAConvLayer(CUDA.CuArray(layer.weight), b4, layer.stride, layer.padding)
+    b4_host = reshape(T.(layer.bias), 1, 1, cout, 1)
+    w_host = T === Float32 ? layer.weight : T.(layer.weight)
+    return XFeatCUDAConvLayer{T}(CUDA.CuArray(w_host), CUDA.CuArray(b4_host), layer.stride, layer.padding)
 end
 
 function _to_cuda_linear(layer::NeuralFeatures.FoldedLinearLayer)
     return XFeatCUDALinearLayer(CUDA.CuMatrix(layer.weight), CUDA.CuVector(layer.bias))
 end
 
-function _to_cuda_weights(cpu::NeuralFeatures.XFeatCPUWeights; pedantic::Bool = true)::XFeatCUDAWeights
-    skip1_b4 = CUDA.CuArray(reshape(cpu.skip1_bias, 1, 1, length(cpu.skip1_bias), 1))
-    return XFeatCUDAWeights(
-        map(_to_cuda_conv, cpu.block1),
-        CUDA.CuArray(cpu.skip1_weight),
+function _cuda_precision_config(::Type{P}) where {P<:NeuralFeatures.AbstractPrecision}
+    if P === NeuralFeatures.FP32
+        return Float32, true
+    elseif P === NeuralFeatures.FP16 || P === NeuralFeatures.MixedPrecision{NeuralFeatures.FP16,NeuralFeatures.FP32}
+        return Float16, false
+    end
+    throw(
+        ArgumentError(
+            "Unsupported CUDA precision $P for XFeat (supported: FP32(), FP16(), MixedPrecision(FP16(), FP32()))",
+        ),
+    )
+end
+
+function _to_cuda_weights(
+    cpu::NeuralFeatures.XFeatCPUWeights,
+    ::Type{T} = Float32;
+    pedantic::Bool = true,
+)::XFeatCUDAWeights{T} where {T<:Union{Float32,Float16}}
+    skip1_b4 = CUDA.CuArray(reshape(T.(cpu.skip1_bias), 1, 1, length(cpu.skip1_bias), 1))
+    skip1_w = CUDA.CuArray(T === Float32 ? cpu.skip1_weight : T.(cpu.skip1_weight))
+    conv_fn = layer -> _to_cuda_conv(layer, T)
+    return XFeatCUDAWeights{T}(
+        map(conv_fn, cpu.block1),
+        skip1_w,
         skip1_b4,
-        map(_to_cuda_conv, cpu.block2),
-        map(_to_cuda_conv, cpu.block3),
-        map(_to_cuda_conv, cpu.block4),
-        map(_to_cuda_conv, cpu.block5),
-        map(_to_cuda_conv, cpu.block_fusion),
-        map(_to_cuda_conv, cpu.heatmap_head),
-        map(_to_cuda_conv, cpu.keypoint_head),
+        map(conv_fn, cpu.block2),
+        map(conv_fn, cpu.block3),
+        map(conv_fn, cpu.block4),
+        map(conv_fn, cpu.block5),
+        map(conv_fn, cpu.block_fusion),
+        map(conv_fn, cpu.heatmap_head),
+        map(conv_fn, cpu.keypoint_head),
         map(_to_cuda_linear, cpu.fine_matcher_hidden),
         _to_cuda_linear(cpu.fine_matcher_out),
         pedantic,
@@ -68,9 +88,9 @@ function prepare_xfeat_cuda(
     cpu_weights::NeuralFeatures.XFeatCPUWeights,
 ) where {P<:NeuralFeatures.AbstractPrecision}
     _select_cuda_device!(context)
-    pedantic = P === NeuralFeatures.FP32
-    weights = _to_cuda_weights(cpu_weights; pedantic = pedantic)
-    return NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights}(
+    T, pedantic = _cuda_precision_config(P)
+    weights = _to_cuda_weights(cpu_weights, T; pedantic = pedantic)
+    return NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}}(
         spec,
         context,
         weights,
@@ -83,69 +103,87 @@ function prepare_xfeatstar_cuda(
     cpu_weights::NeuralFeatures.XFeatCPUWeights,
 ) where {P<:NeuralFeatures.AbstractPrecision}
     _select_cuda_device!(context)
-    pedantic = P === NeuralFeatures.FP32
-    weights = _to_cuda_weights(cpu_weights; pedantic = pedantic)
-    return NeuralFeatures.PreparedModel{NeuralFeatures.XFeatStar,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights}(
+    T, pedantic = _cuda_precision_config(P)
+    weights = _to_cuda_weights(cpu_weights, T; pedantic = pedantic)
+    return NeuralFeatures.PreparedModel{NeuralFeatures.XFeatStar,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}}(
         spec,
         context,
         weights,
     )
 end
 
-mutable struct XFeatCUDAWorkspace <: NeuralFeatures.AbstractWorkspace
+mutable struct XFeatCUDAWorkspace{T<:Union{Float32,Float16}} <: NeuralFeatures.AbstractWorkspace
     device::Int
     height::Int
     width::Int
     batch::Int
     top_k::Int
+    img_gpu3::CUDA.CuArray{Float32,4}
+    img_gpu1::CUDA.CuArray{Float32,4}
     resized3::CUDA.CuArray{Float32,4}
     resized1::CUDA.CuArray{Float32,4}
     mean_tmp::CUDA.CuArray{Float32,4}
-    norm_x::CUDA.CuArray{Float32,4}
-    unfolded::CUDA.CuArray{Float32,4}
-    b1_0::CUDA.CuArray{Float32,4}
-    b1_1::CUDA.CuArray{Float32,4}
-    b1_2::CUDA.CuArray{Float32,4}
-    b1_3::CUDA.CuArray{Float32,4}
-    skip_pool::CUDA.CuArray{Float32,4}
-    skip_proj::CUDA.CuArray{Float32,4}
-    b2_0::CUDA.CuArray{Float32,4}
-    b2_1::CUDA.CuArray{Float32,4}
-    b3_0::CUDA.CuArray{Float32,4}
-    b3_1::CUDA.CuArray{Float32,4}
-    b3_2::CUDA.CuArray{Float32,4}
-    b4_0::CUDA.CuArray{Float32,4}
-    b4_1::CUDA.CuArray{Float32,4}
-    b4_2::CUDA.CuArray{Float32,4}
-    b5_0::CUDA.CuArray{Float32,4}
-    b5_1::CUDA.CuArray{Float32,4}
-    b5_2::CUDA.CuArray{Float32,4}
-    b5_3::CUDA.CuArray{Float32,4}
-    up4::CUDA.CuArray{Float32,4}
-    up5::CUDA.CuArray{Float32,4}
-    fusion_sum::CUDA.CuArray{Float32,4}
-    fusion_0::CUDA.CuArray{Float32,4}
-    fusion_1::CUDA.CuArray{Float32,4}
-    feats_raw::CUDA.CuArray{Float32,4}
+    norm_x_f32::CUDA.CuArray{Float32,4}
+    norm_x::CUDA.CuArray{T,4}
+    unfolded::CUDA.CuArray{T,4}
+    b1_0::CUDA.CuArray{T,4}
+    b1_1::CUDA.CuArray{T,4}
+    b1_2::CUDA.CuArray{T,4}
+    b1_3::CUDA.CuArray{T,4}
+    skip_pool::CUDA.CuArray{T,4}
+    skip_proj::CUDA.CuArray{T,4}
+    b2_0::CUDA.CuArray{T,4}
+    b2_1::CUDA.CuArray{T,4}
+    b3_0::CUDA.CuArray{T,4}
+    b3_1::CUDA.CuArray{T,4}
+    b3_2::CUDA.CuArray{T,4}
+    b4_0::CUDA.CuArray{T,4}
+    b4_1::CUDA.CuArray{T,4}
+    b4_2::CUDA.CuArray{T,4}
+    b5_0::CUDA.CuArray{T,4}
+    b5_1::CUDA.CuArray{T,4}
+    b5_2::CUDA.CuArray{T,4}
+    b5_3::CUDA.CuArray{T,4}
+    up4::CUDA.CuArray{T,4}
+    up5::CUDA.CuArray{T,4}
+    fusion_sum::CUDA.CuArray{T,4}
+    fusion_0::CUDA.CuArray{T,4}
+    fusion_1::CUDA.CuArray{T,4}
+    feats_raw::CUDA.CuArray{T,4}
+    feats_raw_f32::CUDA.CuArray{Float32,4}
     feats_norm::CUDA.CuArray{Float32,4}
-    hhead_0::CUDA.CuArray{Float32,4}
-    hhead_1::CUDA.CuArray{Float32,4}
-    reliability::CUDA.CuArray{Float32,4}
-    khead_0::CUDA.CuArray{Float32,4}
-    khead_1::CUDA.CuArray{Float32,4}
-    khead_2::CUDA.CuArray{Float32,4}
-    kp_logits::CUDA.CuArray{Float32,4}
+    hhead_0::CUDA.CuArray{T,4}
+    hhead_1::CUDA.CuArray{T,4}
+    reliability::CUDA.CuArray{T,4}
+    reliability_f32::CUDA.CuArray{Float32,4}
+    khead_0::CUDA.CuArray{T,4}
+    khead_1::CUDA.CuArray{T,4}
+    khead_2::CUDA.CuArray{T,4}
+    kp_logits::CUDA.CuArray{T,4}
+    kp_logits_f32::CUDA.CuArray{Float32,4}
     kp_heatmap::CUDA.CuArray{Float32,4}
     nms_pool::CUDA.CuArray{Float32,4}
+    nms_mask::CUDA.CuVector{Int32}
+    nms_offsets::CUDA.CuVector{Int32}
+    nms_xs::CUDA.CuVector{Int32}
+    nms_ys::CUDA.CuVector{Int32}
+    cand_grid::CUDA.CuMatrix{Float32}
+    cand_kp_probs::CUDA.CuMatrix{Float32}
+    cand_rel_probs::CUDA.CuMatrix{Float32}
+    cand_scores::CUDA.CuVector{Float32}
+    topk_keys::CUDA.CuVector{UInt64}
+    topk_order::CUDA.CuVector{Int32}
+    sel_grid::CUDA.CuMatrix{Float32}
+    pos_count_buf::CUDA.CuVector{Int32}
     const in_use::Threads.Atomic{Bool}
 end
 
 function xfeat_cuda_workspace(
-    model::NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights},
+    model::NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}},
     height::Int,
     width::Int,
     batch::Int,
-) where {P<:NeuralFeatures.AbstractPrecision}
+) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     CUDA.device!(model.context.backend.device)
     wp = 32 * fld(width, 32)
     hp = 32 * fld(height, 32)
@@ -154,52 +192,81 @@ function xfeat_cuda_workspace(
     w8, h8 = wp ÷ 8, hp ÷ 8
     w16, h16 = wp ÷ 16, hp ÷ 16
     w32, h32 = wp ÷ 32, hp ÷ 32
+    max_pts = wp * hp
+    max_sel = min(max(model.spec.top_k, 1), max_pts)
 
-    return XFeatCUDAWorkspace(
+    norm_x_f32 = CUDA.CuArray{Float32,4}(undef, wp, hp, 1, batch)
+    norm_x = T === Float32 ? norm_x_f32 : CUDA.CuArray{T,4}(undef, wp, hp, 1, batch)
+    feats_raw = CUDA.CuArray{T,4}(undef, w8, h8, 64, batch)
+    feats_raw_f32 = T === Float32 ? feats_raw : CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch)
+    reliability = CUDA.CuArray{T,4}(undef, w8, h8, 1, batch)
+    reliability_f32 = T === Float32 ? reliability : CUDA.CuArray{Float32,4}(undef, w8, h8, 1, batch)
+    kp_logits = CUDA.CuArray{T,4}(undef, w8, h8, 65, batch)
+    kp_logits_f32 = T === Float32 ? kp_logits : CUDA.CuArray{Float32,4}(undef, w8, h8, 65, batch)
+
+    return XFeatCUDAWorkspace{T}(
         model.context.backend.device,
         height,
         width,
         batch,
         model.spec.top_k,
+        CUDA.CuArray{Float32,4}(undef, width, height, 3, batch),
+        CUDA.CuArray{Float32,4}(undef, width, height, 1, batch),
         CUDA.CuArray{Float32,4}(undef, wp, hp, 3, batch),
         CUDA.CuArray{Float32,4}(undef, wp, hp, 1, batch),
         CUDA.CuArray{Float32,4}(undef, wp, hp, 1, batch),
+        norm_x_f32,
+        norm_x,
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, wp, hp, 4, batch),
+        CUDA.CuArray{T,4}(undef, wp ÷ 2, hp ÷ 2, 8, batch),
+        CUDA.CuArray{T,4}(undef, wp ÷ 2, hp ÷ 2, 8, batch),
+        CUDA.CuArray{T,4}(undef, w4, h4, 24, batch),
+        CUDA.CuArray{T,4}(undef, w4, h4, 1, batch),
+        CUDA.CuArray{T,4}(undef, w4, h4, 24, batch),
+        CUDA.CuArray{T,4}(undef, w4, h4, 24, batch),
+        CUDA.CuArray{T,4}(undef, w4, h4, 24, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w16, h16, 64, batch),
+        CUDA.CuArray{T,4}(undef, w16, h16, 64, batch),
+        CUDA.CuArray{T,4}(undef, w16, h16, 64, batch),
+        CUDA.CuArray{T,4}(undef, w32, h32, 128, batch),
+        CUDA.CuArray{T,4}(undef, w32, h32, 128, batch),
+        CUDA.CuArray{T,4}(undef, w32, h32, 128, batch),
+        CUDA.CuArray{T,4}(undef, w32, h32, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        feats_raw,
+        feats_raw_f32,
+        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        reliability,
+        reliability_f32,
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        CUDA.CuArray{T,4}(undef, w8, h8, 64, batch),
+        kp_logits,
+        kp_logits_f32,
         CUDA.CuArray{Float32,4}(undef, wp, hp, 1, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, wp, hp, 4, batch),
-        CUDA.CuArray{Float32,4}(undef, wp ÷ 2, hp ÷ 2, 8, batch),
-        CUDA.CuArray{Float32,4}(undef, wp ÷ 2, hp ÷ 2, 8, batch),
-        CUDA.CuArray{Float32,4}(undef, w4, h4, 24, batch),
-        CUDA.CuArray{Float32,4}(undef, w4, h4, 1, batch),
-        CUDA.CuArray{Float32,4}(undef, w4, h4, 24, batch),
-        CUDA.CuArray{Float32,4}(undef, w4, h4, 24, batch),
-        CUDA.CuArray{Float32,4}(undef, w4, h4, 24, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w16, h16, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w16, h16, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w16, h16, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w32, h32, 128, batch),
-        CUDA.CuArray{Float32,4}(undef, w32, h32, 128, batch),
-        CUDA.CuArray{Float32,4}(undef, w32, h32, 128, batch),
-        CUDA.CuArray{Float32,4}(undef, w32, h32, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 1, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 64, batch),
-        CUDA.CuArray{Float32,4}(undef, w8, h8, 65, batch),
         CUDA.CuArray{Float32,4}(undef, wp, hp, 1, batch),
-        CUDA.CuArray{Float32,4}(undef, wp, hp, 1, batch),
+        CUDA.CuVector{Int32}(undef, max_pts),
+        CUDA.CuVector{Int32}(undef, max_pts),
+        CUDA.CuVector{Int32}(undef, max_pts),
+        CUDA.CuVector{Int32}(undef, max_pts),
+        CUDA.CuMatrix{Float32}(undef, 2, max_pts),
+        CUDA.CuMatrix{Float32}(undef, 1, max_pts),
+        CUDA.CuMatrix{Float32}(undef, 1, max_pts),
+        CUDA.CuVector{Float32}(undef, max_pts),
+        CUDA.CuVector{UInt64}(undef, max_pts),
+        CUDA.CuVector{Int32}(undef, max_sel),
+        CUDA.CuMatrix{Float32}(undef, 2, max_sel),
+        CUDA.CuVector{Int32}(undef, 1),
         Threads.Atomic{Bool}(false),
     )
 end
@@ -217,12 +284,12 @@ end
 end
 
 @inline function _run_cuda_conv!(
-    out::CUDA.CuArray{Float32,4},
-    x::CUDA.CuArray{Float32,4},
-    layer::XFeatCUDAConvLayer;
+    out::CUDA.CuArray{T,4},
+    x::CUDA.CuArray{T,4},
+    layer::XFeatCUDAConvLayer{T};
     relu::Bool,
     pedantic::Bool,
-)
+) where {T<:Union{Float32,Float16}}
     return cuda_conv2d!(
         out,
         x,
@@ -235,7 +302,10 @@ end
     )
 end
 
-function _xfeat_cuda_preprocess!(ws::XFeatCUDAWorkspace, img_gpu::CUDA.CuArray{Float32,4})::Tuple{Float32,Float32}
+function _xfeat_cuda_preprocess!(
+    ws::XFeatCUDAWorkspace{T},
+    img_gpu::CUDA.CuArray{Float32,4},
+)::Tuple{Float32,Float32} where {T<:Union{Float32,Float16}}
     w, h, c, b = size(img_gpu)
     wp = size(ws.norm_x, 1)
     hp = size(ws.norm_x, 2)
@@ -244,11 +314,15 @@ function _xfeat_cuda_preprocess!(ws::XFeatCUDAWorkspace, img_gpu::CUDA.CuArray{F
 
     resized = c == 3 ? ws.resized3 : (c == 1 ? ws.resized1 : CUDA.CuArray{Float32,4}(undef, wp, hp, c, b))
     cuda_resize_bilinear!(resized, img_gpu)
-    cuda_channel_mean_instancenorm2d!(ws.norm_x, resized, ws.mean_tmp; eps = 1.0f-5)
+    cuda_channel_mean_instancenorm2d!(ws.norm_x_f32, resized, ws.mean_tmp; eps = 1.0f-5)
+    cuda_cast!(ws.norm_x, ws.norm_x_f32)
     return rw, rh
 end
 
-function _xfeat_cuda_forward_backbone!(ws::XFeatCUDAWorkspace, weights::XFeatCUDAWeights)::Nothing
+function _xfeat_cuda_forward_backbone!(
+    ws::XFeatCUDAWorkspace{T},
+    weights::XFeatCUDAWeights{T},
+)::Nothing where {T<:Union{Float32,Float16}}
     ped = weights.pedantic
 
     _run_cuda_conv!(ws.b1_0, ws.norm_x, weights.block1[1]; relu = true, pedantic = ped)
@@ -287,13 +361,17 @@ function _xfeat_cuda_forward_backbone!(ws::XFeatCUDAWorkspace, weights::XFeatCUD
     _run_cuda_conv!(ws.hhead_0, ws.feats_raw, weights.heatmap_head[1]; relu = true, pedantic = ped)
     _run_cuda_conv!(ws.hhead_1, ws.hhead_0, weights.heatmap_head[2]; relu = true, pedantic = ped)
     _run_cuda_conv!(ws.reliability, ws.hhead_1, weights.heatmap_head[3]; relu = false, pedantic = ped)
-    cuda_sigmoid!(ws.reliability)
 
     cuda_pixel_unshuffle_8x8!(ws.unfolded, ws.norm_x)
     _run_cuda_conv!(ws.khead_0, ws.unfolded, weights.keypoint_head[1]; relu = true, pedantic = ped)
     _run_cuda_conv!(ws.khead_1, ws.khead_0, weights.keypoint_head[2]; relu = true, pedantic = ped)
     _run_cuda_conv!(ws.khead_2, ws.khead_1, weights.keypoint_head[3]; relu = true, pedantic = ped)
     _run_cuda_conv!(ws.kp_logits, ws.khead_2, weights.keypoint_head[4]; relu = false, pedantic = ped)
+
+    cuda_cast!(ws.feats_raw_f32, ws.feats_raw)
+    cuda_cast!(ws.reliability_f32, ws.reliability)
+    cuda_sigmoid!(ws.reliability_f32)
+    cuda_cast!(ws.kp_logits_f32, ws.kp_logits)
     return nothing
 end
 
@@ -346,38 +424,62 @@ function _gather_sparse_kernel!(
     return nothing
 end
 
+function _xfeat_cuda_input_gpu(ws::XFeatCUDAWorkspace, img_in::CUDA.CuArray{Float32,4})
+    return img_in
+end
+
+function _xfeat_cuda_input_gpu(ws::XFeatCUDAWorkspace, img_in::Array{Float32,4})
+    w_orig, h_orig, c, b = size(img_in)
+    if c == 3
+        copyto!(ws.img_gpu3, img_in)
+        return ws.img_gpu3
+    elseif c == 1
+        copyto!(ws.img_gpu1, img_in)
+        return ws.img_gpu1
+    else
+        return CUDA.CuArray(img_in)
+    end
+end
+
 function _xfeat_cuda_sparse_extract(
-    ws::XFeatCUDAWorkspace,
-    weights::XFeatCUDAWeights,
-    img_whcb::Array{Float32,4},
+    ws::XFeatCUDAWorkspace{T},
+    weights::XFeatCUDAWeights{T},
+    img_in::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
     top_k::Int,
     detection_threshold::Float32,
-)
-    w_orig, h_orig, _, b = size(img_whcb)
+) where {T<:Union{Float32,Float16}}
+    w_orig, h_orig, _, b = size(img_in)
     b == 1 || throw(ArgumentError("extract expects batch size 1, got $b"))
     (ws.width == w_orig && ws.height == h_orig) || throw(
         DimensionMismatch("Workspace sized for ($(ws.height), $(ws.width)), got ($h_orig, $w_orig)"),
     )
+    top_k <= ws.top_k || throw(
+        DimensionMismatch("Workspace sized for top_k=$(ws.top_k), got $top_k"),
+    )
 
-    img_gpu = CUDA.CuArray(img_whcb)
+    img_gpu = _xfeat_cuda_input_gpu(ws, img_in)
     rw, rh = _xfeat_cuda_preprocess!(ws, img_gpu)
     _xfeat_cuda_forward_backbone!(ws, weights)
 
     wp = size(ws.norm_x, 1)
     hp = size(ws.norm_x, 2)
 
-    cuda_l2_normalize_channels!(ws.feats_norm, ws.feats_raw; eps = 1.0f-12)
-    cuda_unpack_keypoint_heatmap!(ws.kp_heatmap, ws.kp_logits)
+    cuda_l2_normalize_channels!(ws.feats_norm, ws.feats_raw_f32; eps = 1.0f-12)
+    cuda_unpack_keypoint_heatmap!(ws.kp_heatmap, ws.kp_logits_f32)
 
-    nms_xs, nms_ys, _ = cuda_nms_5x5!(
+    n_cand = cuda_nms_5x5_ws!(
+        ws.nms_xs,
+        ws.nms_ys,
+        nothing,
+        ws.nms_mask,
+        ws.nms_offsets,
         ws.kp_heatmap,
         ws.nms_pool,
         1;
         threshold = detection_threshold,
         suppress_origin = true,
     )
-    n_cand = length(nms_xs)
-    if n_cand == 0
+    if n_cand == 0 || top_k == 0
         return NeuralFeatures.Features(
             NeuralFeatures.XFeatDescriptor(),
             CUDA.CuMatrix{Float32}(undef, 2, 0),
@@ -387,7 +489,9 @@ function _xfeat_cuda_sparse_extract(
         )
     end
 
-    cand_grid = CUDA.CuMatrix{Float32}(undef, 2, n_cand)
+    nms_xs = view(ws.nms_xs, 1:n_cand)
+    nms_ys = view(ws.nms_ys, 1:n_cand)
+    cand_grid = view(ws.cand_grid, :, 1:n_cand)
     threads = 256
     blocks = cld(n_cand, threads)
     CUDA.@cuda threads = threads blocks = blocks _normgrid_and_scores_kernel!(
@@ -399,19 +503,17 @@ function _xfeat_cuda_sparse_extract(
         n_cand,
     )
 
-    kp_probs = CUDA.CuMatrix{Float32}(undef, 1, n_cand)
-    rel_probs = CUDA.CuMatrix{Float32}(undef, 1, n_cand)
+    kp_probs = view(ws.cand_kp_probs, :, 1:n_cand)
+    rel_probs = view(ws.cand_rel_probs, :, 1:n_cand)
     cuda_grid_sample_2d!(kp_probs, ws.kp_heatmap, cand_grid, 1; mode = :nearest)
-    cuda_grid_sample_2d!(rel_probs, ws.reliability, cand_grid, 1; mode = :bilinear)
+    cuda_grid_sample_2d!(rel_probs, ws.reliability_f32, cand_grid, 1; mode = :bilinear)
 
-    cand_scores = CUDA.CuVector{Float32}(undef, n_cand)
+    cand_scores = view(ws.cand_scores, 1:n_cand)
     CUDA.@cuda threads = threads blocks = blocks _mul_scores_kernel!(cand_scores, kp_probs, rel_probs, n_cand)
 
-    order = cuda_topk_desc(cand_scores, top_k)
-    n_top = length(order)
-    # Filter strictly positive scores using device mask sum (safe under allowscalar(false))
-    ordered_scores = cand_scores[order]
-    n_pos = Int(CUDA.sum(ordered_scores .> 0.0f0))
+    n_top = cuda_topk_desc!(ws.topk_order, ws.topk_keys, cand_scores, top_k; n = n_cand)
+    order = view(ws.topk_order, 1:n_top)
+    n_pos = cuda_count_positive_ordered(ws.pos_count_buf, cand_scores, order, n_top)
     if n_pos == 0
         return NeuralFeatures.Features(
             NeuralFeatures.XFeatDescriptor(),
@@ -422,7 +524,7 @@ function _xfeat_cuda_sparse_extract(
         )
     end
 
-    sel_grid = CUDA.CuMatrix{Float32}(undef, 2, n_pos)
+    sel_grid = view(ws.sel_grid, :, 1:n_pos)
     kpts_out = CUDA.CuMatrix{Float32}(undef, 2, n_pos)
     scores_out = CUDA.CuVector{Float32}(undef, n_pos)
     blocks_pos = cld(n_pos, threads)
@@ -448,16 +550,16 @@ function _xfeat_cuda_sparse_extract(
 end
 
 function extract_xfeat_cuda(
-    extractor::NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights},
-    img_whcb::Array{Float32,4},
-) where {P<:NeuralFeatures.AbstractPrecision}
-    w, h, _, b = size(img_whcb)
+    extractor::NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}},
+    img_in::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
+) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
+    w, h, _, b = size(img_in)
     ws = xfeat_cuda_workspace(extractor, h, w, b)
     return _with_cuda_lease(ws) do leased
         _xfeat_cuda_sparse_extract(
             leased,
             extractor.weights,
-            img_whcb,
+            img_in,
             extractor.spec.top_k,
             extractor.spec.detection_threshold,
         )
@@ -465,15 +567,15 @@ function extract_xfeat_cuda(
 end
 
 function extract_xfeat_cuda!(
-    ws::XFeatCUDAWorkspace,
-    extractor::NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights},
-    img_whcb::Array{Float32,4},
-) where {P<:NeuralFeatures.AbstractPrecision}
+    ws::XFeatCUDAWorkspace{T},
+    extractor::NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}},
+    img_in::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
+) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     return _with_cuda_lease(ws) do leased
         _xfeat_cuda_sparse_extract(
             leased,
             extractor.weights,
-            img_whcb,
+            img_in,
             extractor.spec.top_k,
             extractor.spec.detection_threshold,
         )
@@ -505,12 +607,20 @@ function _gather_matched_coords_kernel!(pts_a, pts_b, kpts_a, kpts_b, idx_a, idx
 end
 
 function match_images_xfeat_cuda(
-    extractor::NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights},
-    img_a::Array{Float32,4},
-    img_b::Array{Float32,4},
-) where {P<:NeuralFeatures.AbstractPrecision}
-    fa = extract_xfeat_cuda(extractor, img_a)
-    fb = extract_xfeat_cuda(extractor, img_b)
+    extractor::NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}},
+    img_a::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
+    img_b::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
+) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
+    wa, ha, _, ba = size(img_a)
+    wb, hb, _, bb = size(img_b)
+    if (wa, ha, ba) == (wb, hb, bb)
+        ws = xfeat_cuda_workspace(extractor, ha, wa, ba)
+        fa = extract_xfeat_cuda!(ws, extractor, img_a)
+        fb = extract_xfeat_cuda!(ws, extractor, img_b)
+    else
+        fa = extract_xfeat_cuda(extractor, img_a)
+        fb = extract_xfeat_cuda(extractor, img_b)
+    end
     m = match_features_cuda(NeuralFeatures.MutualNearestNeighbors(; min_score = -1.0f0), fa, fb)
     k = length(m.indices_a)
     if k == 0
@@ -564,12 +674,12 @@ function _gather_dense_cells_kernel!(
 end
 
 function _xfeat_cuda_dense_single_scale(
-    weights::XFeatCUDAWeights,
-    device::Int,
+    weights::XFeatCUDAWeights{T},
+    context::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend,P},
     img_gpu::CUDA.CuArray{Float32,4},
     top_k::Int,
     outer_scale::Float64,
-)
+) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     w_orig, h_orig, c, b = size(img_gpu)
     b == 1 || throw(ArgumentError("XFeatStar expects batch size 1, got $b"))
 
@@ -589,21 +699,20 @@ function _xfeat_cuda_dense_single_scale(
 
     w_s, h_s = size(scaled_img, 1), size(scaled_img, 2)
     dummy_spec = NeuralFeatures.XFeat(; top_k = max(top_k, 1))
-    dummy_ctx = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = device); precision = NeuralFeatures.FP32())
-    dummy_model = NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,NeuralFeatures.FP32,XFeatCUDAWeights}(
+    dummy_model = NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}}(
         dummy_spec,
-        dummy_ctx,
+        context,
         weights,
     )
     ws = xfeat_cuda_workspace(dummy_model, h_s, w_s, 1)
     rw, rh = _xfeat_cuda_preprocess!(ws, scaled_img)
     _xfeat_cuda_forward_backbone!(ws, weights)
 
-    w8, h8 = size(ws.feats_raw, 1), size(ws.feats_raw, 2)
+    w8, h8 = size(ws.feats_raw_f32, 1), size(ws.feats_raw_f32, 2)
     n_cells = w8 * h8
     budget = top_k < 1 ? n_cells : min(n_cells, top_k)
 
-    rel_flat = vec(view(ws.reliability, :, :, 1, 1))
+    rel_flat = vec(view(ws.reliability_f32, :, :, 1, 1))
     order = cuda_topk_desc(rel_flat, budget)
     n_sel = length(order)
 
@@ -617,7 +726,7 @@ function _xfeat_cuda_dense_single_scale(
     CUDA.@cuda threads = threads blocks = blocks _gather_dense_cells_kernel!(
         kpts,
         descs,
-        ws.feats_raw,
+        ws.feats_raw_f32,
         order,
         w8,
         rw,
@@ -718,34 +827,34 @@ function _scatter_fine_matches_kernel!(
 end
 
 function match_images_xfeatstar_cuda(
-    matcher::NeuralFeatures.PreparedModel{NeuralFeatures.XFeatStar,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights},
-    img_a_cpu::Array{Float32,4},
-    img_b_cpu::Array{Float32,4},
-) where {P<:NeuralFeatures.AbstractPrecision}
+    matcher::NeuralFeatures.PreparedModel{NeuralFeatures.XFeatStar,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}},
+    img_a_in::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
+    img_b_in::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
+) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     _select_cuda_device!(matcher.context)
     weights = matcher.weights
-    dev = matcher.context.backend.device
-    img_a = CUDA.CuArray(img_a_cpu)
-    img_b = CUDA.CuArray(img_b_cpu)
+    ctx = matcher.context
+    img_a = img_a_in isa CUDA.CuArray{Float32,4} ? img_a_in : CUDA.CuArray(img_a_in)
+    img_b = img_b_in isa CUDA.CuArray{Float32,4} ? img_b_in : CUDA.CuArray(img_b_in)
 
     kpts_a, descs_a, scales_a = if matcher.spec.multiscale
         k1 = trunc(Int, matcher.spec.top_k * 0.20)
         k2 = trunc(Int, matcher.spec.top_k * 0.80)
-        ka1, da1, sa1 = _xfeat_cuda_dense_single_scale(weights, dev, img_a, k1, 0.6)
-        ka2, da2, sa2 = _xfeat_cuda_dense_single_scale(weights, dev, img_a, k2, 1.3)
+        ka1, da1, sa1 = _xfeat_cuda_dense_single_scale(weights, ctx, img_a, k1, 0.6)
+        ka2, da2, sa2 = _xfeat_cuda_dense_single_scale(weights, ctx, img_a, k2, 1.3)
         (hcat(ka1, ka2), hcat(da1, da2), vcat(sa1, sa2))
     else
-        _xfeat_cuda_dense_single_scale(weights, dev, img_a, matcher.spec.top_k, 1.0)
+        _xfeat_cuda_dense_single_scale(weights, ctx, img_a, matcher.spec.top_k, 1.0)
     end
 
     kpts_b, descs_b, _ = if matcher.spec.multiscale
         k1 = trunc(Int, matcher.spec.top_k * 0.20)
         k2 = trunc(Int, matcher.spec.top_k * 0.80)
-        kb1, db1, _ = _xfeat_cuda_dense_single_scale(weights, dev, img_b, k1, 0.6)
-        kb2, db2, _ = _xfeat_cuda_dense_single_scale(weights, dev, img_b, k2, 1.3)
+        kb1, db1, _ = _xfeat_cuda_dense_single_scale(weights, ctx, img_b, k1, 0.6)
+        kb2, db2, _ = _xfeat_cuda_dense_single_scale(weights, ctx, img_b, k2, 1.3)
         (hcat(kb1, kb2), hcat(db1, db2), nothing)
     else
-        _xfeat_cuda_dense_single_scale(weights, dev, img_b, matcher.spec.top_k, 1.0)
+        _xfeat_cuda_dense_single_scale(weights, ctx, img_b, matcher.spec.top_k, 1.0)
     end
 
     idx_a, idx_b, _ = cuda_mnn_striped(descs_a, descs_b; min_score = -1.0f0)

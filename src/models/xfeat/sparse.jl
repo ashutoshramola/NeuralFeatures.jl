@@ -138,7 +138,7 @@ function _xfeat_sparse_extract(
         )
     end
 
-    sel_grid = Matrix{Float32}(undef, 2, n_pos)
+    sel_grid = view(ws.sel_grid, :, 1:n_pos)
     kpts_out = Matrix{Float32}(undef, 2, n_pos)
     scores_out = Vector{Float32}(undef, n_pos)
     @inbounds for i in 1:n_pos
@@ -184,8 +184,8 @@ function extract(
 ) where {P<:AbstractPrecision,W}
     ext = _cuda_ext()
     ext === nothing && error("CUDA extension not loaded.")
-    img_whcb = _to_whcb_f32(image)
-    return Base.invokelatest(ext.extract_xfeat_cuda, extractor, img_whcb)
+    img_in = _cuda_img_input(image)
+    return Base.invokelatest(ext.extract_xfeat_cuda, extractor, img_in)
 end
 
 function extract!(
@@ -212,8 +212,8 @@ function extract!(
 ) where {P<:AbstractPrecision,W}
     ext = _cuda_ext()
     ext === nothing && error("CUDA extension not loaded.")
-    img_whcb = _to_whcb_f32(image)
-    return Base.invokelatest(ext.extract_xfeat_cuda!, ws, extractor, img_whcb)
+    img_in = _cuda_img_input(image)
+    return Base.invokelatest(ext.extract_xfeat_cuda!, ws, extractor, img_in)
 end
 
 function match_features(
@@ -282,7 +282,7 @@ function match_images(
 ) where {P<:AbstractPrecision,W}
     ext = _cuda_ext()
     ext === nothing && error("CUDA extension not loaded.")
-    img_a = _to_whcb_f32(image_a)
-    img_b = _to_whcb_f32(image_b)
+    img_a = _cuda_img_input(image_a)
+    img_b = _cuda_img_input(image_b)
     return Base.invokelatest(ext.match_images_xfeat_cuda, extractor, img_a, img_b)
 end

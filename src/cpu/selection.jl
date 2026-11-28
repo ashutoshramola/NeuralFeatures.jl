@@ -12,17 +12,23 @@ function nms_5x5!(xs::Vector{Int32}, ys::Vector{Int32}, probs::Vector{Float32},
     _maxpool2d_batch!(pool_buf, heatmap, pooled_batch, batch_idx, (5, 5), (1, 1), (2, 2))
 
     count = 0
-    @inbounds for oy in 1:H, ox in 1:W
-        suppress_origin && ox == 1 && oy == 1 && continue
-        v = heatmap[ox, oy, 1, batch_idx]
-        if v == pool_buf[ox, oy, 1, pooled_batch] && v > threshold
-            count += 1
-            length(xs) < count && resize!(xs, count)
-            length(ys) < count && resize!(ys, count)
-            length(probs) < count && resize!(probs, count)
-            xs[count] = Int32(ox - 1)
-            ys[count] = Int32(oy - 1)
-            probs[count] = v
+    capacity = min(length(xs), length(ys), length(probs))
+    @inbounds for oy in 1:H
+        first_x = suppress_origin && oy == 1 ? 2 : 1
+        for ox in first_x:W
+            v = heatmap[ox, oy, 1, batch_idx]
+            if v > threshold && v == pool_buf[ox, oy, 1, pooled_batch]
+                count += 1
+                if count > capacity
+                    length(xs) < count && resize!(xs, count)
+                    length(ys) < count && resize!(ys, count)
+                    length(probs) < count && resize!(probs, count)
+                    capacity = min(length(xs), length(ys), length(probs))
+                end
+                xs[count] = Int32(ox - 1)
+                ys[count] = Int32(oy - 1)
+                probs[count] = v
+            end
         end
     end
     return count

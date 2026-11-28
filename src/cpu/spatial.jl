@@ -35,10 +35,51 @@ function avgpool2d!(out::Array{Float32,4}, x::Array{Float32,4}; kernel::Tuple{In
     return out
 end
 
+function _maxpool5_rows!(lo::Int, hi::Int, out::Array{Float32,4}, x::Array{Float32,4},
+                         out_batch::Int, in_batch::Int)
+    W, H, _, _ = size(x)
+    @inbounds for row in lo:hi
+        c0, y0 = divrem(row - 1, H)
+        c, y = c0 + 1, y0 + 1
+        if 3 <= y <= H - 2
+            @simd ivdep for ox in 1:W
+                a = max(x[ox, y - 2, c, in_batch], x[ox, y - 1, c, in_batch])
+                b = max(x[ox, y + 1, c, in_batch], x[ox, y + 2, c, in_batch])
+                out[ox, y, c, out_batch] = max(max(a, b), x[ox, y, c, in_batch])
+            end
+        else
+            for ox in 1:W
+                best = -Inf32
+                for iy in max(1, y - 2):min(H, y + 2)
+                    best = max(best, x[ox, iy, c, in_batch])
+                end
+                out[ox, y, c, out_batch] = best
+            end
+        end
+        # Keep the original vertical maxima in registers while replacing this row.
+        a, b = -Inf32, -Inf32
+        middle = out[1, y, c, out_batch]
+        d = W >= 2 ? out[2, y, c, out_batch] : -Inf32
+        for ox in 1:W
+            e = ox + 2 <= W ? out[ox + 2, y, c, out_batch] : -Inf32
+            out[ox, y, c, out_batch] = max(max(a, b), max(max(middle, d), e))
+            a, b, middle, d = b, middle, d, e
+        end
+    end
+    return nothing
+end
+
+const _MAXPOOL5_ROWS = _CPUStaticRows(_maxpool5_rows!,
+    (Ref(_CPU_EMPTY_IMAGE), Ref(_CPU_EMPTY_IMAGE), Ref(1), Ref(1)))
+
 # The caller validates shapes and both batch indices before entering this loop.
 function _maxpool2d_batch!(out::Array{Float32,4}, x::Array{Float32,4}, out_batch::Int, in_batch::Int,
                            kernel::Tuple{Int,Int}, stride::Tuple{Int,Int}, padding::Tuple{Int,Int})
     W, H, C, _ = size(x)
+    if kernel == (5, 5) && stride == (1, 1) && padding == (2, 2)
+        _cpu_rows!(_MAXPOOL5_ROWS, H * C, W * H * C >= 16_384, out, x, out_batch, in_batch)
+        return out
+    end
     Wout, Hout = size(out, 1), size(out, 2)
     KW, KH = kernel
     sx, sy = stride
@@ -82,6 +123,31 @@ end
 
 @inline _resize_lerp(a::Float32, b::Float32, t::Float32) = t == 0.0f0 ? a : (1.0f0 - t) * a + t * b
 
+function _resize_rows!(lo::Int, hi::Int, out::Array{Float32,4}, x::Array{Float32,4},
+                       scale_x::Union{Nothing,Float32}, scale_y::Union{Nothing,Float32})
+    Win, Hin, _, _ = size(x)
+    Wout, Hout, C, _ = size(out)
+    ratio_x = Float32(Win) / Float32(Wout)
+    ratio_y = Float32(Hin) / Float32(Hout)
+    @inbounds for row in lo:hi
+        plane, y = divrem(row - 1, Hout)
+        b0, c0 = divrem(plane, C)
+        oy, c, bi = y + 1, c0 + 1, b0 + 1
+        y0, y1, ty = _resize_axis(oy, Hin, Hout, ratio_y, scale_y)
+        for ox in 1:Wout
+            x0, x1, tx = _resize_axis(ox, Win, Wout, ratio_x, scale_x)
+            lo_val = _resize_lerp(x[x0, y0, c, bi], x[x1, y0, c, bi], tx)
+            hi_val = _resize_lerp(x[x0, y1, c, bi], x[x1, y1, c, bi], tx)
+            out[ox, oy, c, bi] = _resize_lerp(lo_val, hi_val, ty)
+        end
+    end
+    return nothing
+end
+
+const _RESIZE_ROWS = _CPUStaticRows(_resize_rows!,
+    (Ref(_CPU_EMPTY_IMAGE), Ref(_CPU_EMPTY_IMAGE), Ref{Union{Nothing,Float32}}(nothing),
+     Ref{Union{Nothing,Float32}}(nothing)))
+
 function resize_bilinear!(out::Array{Float32,4}, x::Array{Float32,4};
                           scale_x::Union{Nothing,Float32}=nothing, scale_y::Union{Nothing,Float32}=nothing)
     Win, Hin, C, B = size(x)
@@ -94,17 +160,7 @@ function resize_bilinear!(out::Array{Float32,4}, x::Array{Float32,4};
         return copyto!(out, x)
     end
 
-    ratio_x = Float32(Win) / Float32(Wout)
-    ratio_y = Float32(Hin) / Float32(Hout)
-    @inbounds for bi in 1:B, c in 1:C, oy in 1:Hout
-        y0, y1, ty = _resize_axis(oy, Hin, Hout, ratio_y, scale_y)
-        for ox in 1:Wout
-            x0, x1, tx = _resize_axis(ox, Win, Wout, ratio_x, scale_x)
-            lo = _resize_lerp(x[x0, y0, c, bi], x[x1, y0, c, bi], tx)
-            hi = _resize_lerp(x[x0, y1, c, bi], x[x1, y1, c, bi], tx)
-            out[ox, oy, c, bi] = _resize_lerp(lo, hi, ty)
-        end
-    end
+    _cpu_rows!(_RESIZE_ROWS, Hout * C * B, length(out) >= 16_384, out, x, scale_x, scale_y)
     return out
 end
 
@@ -210,23 +266,40 @@ function pixel_unshuffle_8x8!(out::Array{Float32,4}, x::Array{Float32,4})
     return out
 end
 
+function _keypoint_heatmap_rows!(lo::Int, hi::Int, out::Array{Float32,4}, logits::Array{Float32,4})
+    Wc, Hc, _, _ = size(logits)
+    @inbounds for row in lo:hi
+        b0, y0 = divrem(row - 1, Hc)
+        bi, cy = b0 + 1, y0 + 1
+        for cx in 1:Wc
+            best = -Inf32
+            for c in 1:65
+                best = max(best, logits[cx, cy, c, bi])
+            end
+            xp, yp = 8 * (cx - 1) + 1, 8 * (cy - 1) + 1
+            total = 0.0f0
+            for dy in 0:7, dx in 0:7
+                c = 1 + dx + 8 * dy
+                v = exp(logits[cx, cy, c, bi] - best)
+                out[xp + dx, yp + dy, 1, bi] = v
+                total += v
+            end
+            total += exp(logits[cx, cy, 65, bi] - best)
+            for dy in 0:7, dx in 0:7
+                out[xp + dx, yp + dy, 1, bi] /= total
+            end
+        end
+    end
+    return nothing
+end
+
+const _KEYPOINT_HEATMAP_ROWS = _CPUStaticRows(_keypoint_heatmap_rows!,
+    (Ref(_CPU_EMPTY_IMAGE), Ref(_CPU_EMPTY_IMAGE)))
+
 function unpack_keypoint_heatmap!(out::Array{Float32,4}, logits::Array{Float32,4})
     Wc, Hc, C, B = size(logits)
     C == 65 || throw(DimensionMismatch("keypoint logits must have 65 channels"))
     size(out) == (8 * Wc, 8 * Hc, 1, B) || throw(DimensionMismatch("incorrect keypoint heatmap output shape"))
-    @inbounds for bi in 1:B, cy in 1:Hc, cx in 1:Wc
-        best = -Inf32
-        for c in 1:65
-            best = max(best, logits[cx, cy, c, bi])
-        end
-        total = 0.0f0
-        for c in 1:65
-            total += exp(logits[cx, cy, c, bi] - best)
-        end
-        for dy in 0:7, dx in 0:7
-            c = 1 + dx + 8 * dy
-            out[8 * (cx - 1) + dx + 1, 8 * (cy - 1) + dy + 1, 1, bi] = exp(logits[cx, cy, c, bi] - best) / total
-        end
-    end
+    _cpu_rows!(_KEYPOINT_HEATMAP_ROWS, Hc * B, length(out) >= 16_384, out, logits)
     return out
 end

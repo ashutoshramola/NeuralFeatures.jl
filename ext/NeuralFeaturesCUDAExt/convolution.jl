@@ -2,10 +2,11 @@ const _CUDA_OPERATOR_THREADS = 256
 
 @inline _cuda_operator_index() = (Int(CUDA.blockIdx().x) - 1) * Int(CUDA.blockDim().x) + Int(CUDA.threadIdx().x)
 
-function cuda_conv2d!(out::CUDA.CuArray{Float32,4}, x::CUDA.CuArray{Float32,4},
-                      w::CUDA.CuArray{Float32,4}, b4::Union{Nothing,CUDA.CuArray{Float32,4}};
+function cuda_conv2d!(out::CUDA.CuArray{T,4}, x::CUDA.CuArray{T,4},
+                      w::CUDA.CuArray{T,4}, b4::Union{Nothing,CUDA.CuArray{T,4}};
                       stride::Tuple{Int,Int}=(1, 1), padding::Tuple{Int,Int}=(0, 0),
-                      dilation::Tuple{Int,Int}=(1, 1), relu::Bool=false, pedantic::Bool=true)
+                      dilation::Tuple{Int,Int}=(1, 1), relu::Bool=false,
+                      pedantic::Bool=true) where {T<:Union{Float32,Float16}}
     Wout, Hout = NeuralFeatures.conv2d_out_size(size(x, 1), size(x, 2), size(w, 1), size(w, 2);
                                                stride, padding, dilation)
     size(x, 3) == size(w, 3) || throw(DimensionMismatch("input and weight channel counts differ"))
