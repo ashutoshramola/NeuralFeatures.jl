@@ -7,5 +7,7 @@ Manifest.toml
 __pycache__/
 *.pyc
 tools/oracle/.venv/
+tools/oracle/verlab_ref/
+test/fixtures/downloads/
 .DS_Store
 Thumbs.db

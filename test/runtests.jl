@@ -25,4 +25,7 @@ using NeuralFeatures
     include("api.jl")
     include("workspace.jl")
     include("safetensors.jl")
+    include("operators.jl")
+    include("xfeat_parity.jl")
+    include("geometry.jl")
 end

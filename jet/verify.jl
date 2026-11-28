@@ -57,6 +57,72 @@ end
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.FeaturePipeline(al, lg)
     end
 
+    @testset "CPU Operators JET Analysis" begin
+        x = rand(Float32, 16, 16, 3, 1)
+        w = rand(Float32, 3, 3, 3, 4)
+        b = rand(Float32, 4)
+        out = Array{Float32,4}(undef, 16, 16, 4, 1)
+        scratch = Vector{Float32}(undef, 4096)
+        x1 = rand(Float32, 16, 16, 1, 1)
+        out1 = Array{Float32,4}(undef, 16, 16, 1, 1)
+        up = Array{Float32,4}(undef, 32, 32, 1, 1)
+        grid = zeros(Float32, 2, 8)
+        samp = Matrix{Float32}(undef, 4, 8)
+        xs = Vector{Int32}(undef, 256)
+        ys = Vector{Int32}(undef, 256)
+        probs = Vector{Float32}(undef, 256)
+        pool = Array{Float32,4}(undef, 16, 16, 1, 1)
+        order = Vector{Int32}(undef, 256)
+        scores = rand(Float32, 256)
+        da = rand(Float32, 64, 32)
+        db = rand(Float32, 64, 24)
+        ia = Vector{Int32}(undef, 32)
+        ib = Vector{Int32}(undef, 32)
+        ms = Vector{Float32}(undef, 32)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.conv2d!(out, x, w, b, scratch; padding = (1, 1), relu = true)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.conv2d!(out, x, w, b, scratch; padding = (1, 1), relu = true)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.instancenorm2d!(out1, x1)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.instancenorm2d!(out1, x1)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.resize_bilinear!(up, x1)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.resize_bilinear!(up, x1)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.grid_sample_2d!(samp, out, grid, 1; mode = :bicubic)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.grid_sample_2d!(samp, out, grid, 1; mode = :bicubic)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.nms_5x5!(xs, ys, probs, x1, 1, pool)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.nms_5x5!(xs, ys, probs, x1, 1, pool)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.topk_desc!(order, scores, 16)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.topk_desc!(order, scores, 16)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.mnn_tiled!(ia, ib, ms, da, db, scratch)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.mnn_tiled!(ia, ib, ms, da, db, scratch)
+    end
+
+    @testset "XFeat CPU Inference JET Analysis" begin
+        ckpt_path = joinpath(@__DIR__, "..", "test", "fixtures", "downloads", "xfeat.safetensors")
+        if isfile(ckpt_path)
+            xf = NeuralFeatures.prepare(NeuralFeatures.XFeat(); checkpoint_path = ckpt_path)
+            xfs = NeuralFeatures.prepare(NeuralFeatures.XFeatStar(); checkpoint_path = ckpt_path)
+            img = rand(Float32, 64, 64)
+            it = NeuralFeatures.ImageTensor(img)
+            ws = NeuralFeatures.workspace(xf; height = 64, width = 64, batch = 1)
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws, xf, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws, xf, it)
+
+            fa = NeuralFeatures.extract(xf, it)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa, fa)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa, fa)
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(xfs, it, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(xfs, it, it)
+        end
+    end
+
     @testset "SafeTensors Reader JET Analysis" begin
         mktempdir() do dir
             try

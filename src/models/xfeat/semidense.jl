@@ -1,0 +1,230 @@
+function prepare(
+    spec::XFeatStar;
+    context::InferenceContext{CPU,FP32} = InferenceContext(),
+    checkpoint_path::Union{Nothing,AbstractString} = nothing,
+)
+    ckpt = checkpoint_info(:xfeat)
+    resolved = resolve_checkpoint(ckpt; path = checkpoint_path, verify_hash = true)
+    weights = load_xfeat_weights(resolved)
+    return PreparedModel{XFeatStar,CPU,FP32,XFeatWeights}(spec, context, weights)
+end
+
+function _xfeat_dense_single_scale(
+    weights::XFeatWeights,
+    img_whcb::Array{Float32,4},
+    top_k::Int,
+    outer_scale::Float64,
+)::Tuple{Matrix{Float32},Matrix{Float32},Vector{Float32}}
+    w_orig, h_orig, c, b = size(img_whcb)
+    b == 1 || throw(ArgumentError("XFeatStar expects batch size 1, got $b"))
+
+    scaled_img = if outer_scale == 1.0
+        img_whcb
+    else
+        ws_dim = floor(Int, w_orig * outer_scale)
+        hs_dim = floor(Int, h_orig * outer_scale)
+        (ws_dim >= 32 && hs_dim >= 32) || throw(
+            ArgumentError("Scaled image size ($hs_dim, $ws_dim) at scale $outer_scale must be >= 32×32"),
+        )
+        out = Array{Float32,4}(undef, ws_dim, hs_dim, c, 1)
+        scale_f32 = Float32(outer_scale)
+        resize_bilinear!(out, img_whcb; scale_x = scale_f32, scale_y = scale_f32)
+        out
+    end
+
+    w_s, h_s = size(scaled_img, 1), size(scaled_img, 2)
+    ws = XFeatCPUWorkspace(h_s, w_s; batch = 1, top_k = max(top_k, 1))
+    rw, rh = _xfeat_preprocess!(ws, scaled_img)
+    _xfeat_forward_backbone!(ws, weights)
+
+    w8, h8 = size(ws.feats_raw, 1), size(ws.feats_raw, 2)
+    n_cells = w8 * h8
+    budget = top_k < 1 ? n_cells : min(n_cells, top_k)
+
+    # Flatten reliability in raster order (x fastest, y slower) matching PyTorch permute(0,2,3,1).reshape(B, -1)
+    rel_flat = vec(view(ws.reliability, :, :, 1, 1))
+    order = Vector{Int32}(undef, n_cells)
+    n_sel = topk_desc!(order, rel_flat, budget; n = n_cells)
+
+    kpts = Matrix{Float32}(undef, 2, n_sel)
+    descs = Matrix{Float32}(undef, 64, n_sel)
+    inv_s = 1.0f0 / Float32(outer_scale)
+    scales = fill(inv_s, n_sel)
+
+    feats_mat = reshape(view(ws.feats_raw, :, :, :, 1), n_cells, 64)
+    s_f32 = Float32(outer_scale)
+
+    @inbounds for i in 1:n_sel
+        lin = Int(order[i])
+        iy = fld(lin - 1, w8)
+        ix = (lin - 1) - iy * w8
+        kpts[1, i] = (Float32(ix * 8) * rw) / s_f32
+        kpts[2, i] = (Float32(iy * 8) * rh) / s_f32
+        for d in 1:64
+            descs[d, i] = feats_mat[lin, d]
+        end
+    end
+    return kpts, descs, scales
+end
+
+function _xfeat_dense_extract(
+    weights::XFeatWeights,
+    img_whcb::Array{Float32,4},
+    top_k::Int,
+    multiscale::Bool,
+)::Tuple{Matrix{Float32},Matrix{Float32},Vector{Float32}}
+    if !multiscale
+        return _xfeat_dense_single_scale(weights, img_whcb, top_k, 1.0)
+    end
+    k1 = trunc(Int, top_k * 0.20)
+    k2 = trunc(Int, top_k * 0.80)
+    kpts1, descs1, sc1 = _xfeat_dense_single_scale(weights, img_whcb, k1, 0.6)
+    kpts2, descs2, sc2 = _xfeat_dense_single_scale(weights, img_whcb, k2, 1.3)
+    return hcat(kpts1, kpts2), hcat(descs1, descs2), vcat(sc1, sc2)
+end
+
+function _fine_refine(
+    weights::XFeatWeights,
+    kpts_a::Matrix{Float32},
+    descs_a::Matrix{Float32},
+    scales_a::Vector{Float32},
+    kpts_b::Matrix{Float32},
+    descs_b::Matrix{Float32},
+    idx_a::Vector{Int32},
+    idx_b::Vector{Int32},
+    n_matches::Int,
+    confidence_threshold::Float32,
+)::CoordinateMatches{Matrix{Float32},Vector{Float32}}
+    if n_matches == 0
+        return CoordinateMatches(
+            Matrix{Float32}(undef, 2, 0),
+            Matrix{Float32}(undef, 2, 0),
+            Vector{Float32}(undef, 0),
+        )
+    end
+
+    # Concatenate [raw_desc_a; raw_desc_b] -> (128, n_matches)
+    x_in = Matrix{Float32}(undef, 128, n_matches)
+    @inbounds for i in 1:n_matches
+        ia = Int(idx_a[i])
+        ib = Int(idx_b[i])
+        for d in 1:64
+            x_in[d, i] = descs_a[d, ia]
+            x_in[64 + d, i] = descs_b[d, ib]
+        end
+    end
+
+    h1 = Matrix{Float32}(undef, 512, n_matches)
+    h2 = Matrix{Float32}(undef, 512, n_matches)
+    linear!(h1, x_in, weights.fine_matcher_hidden[1].weight, weights.fine_matcher_hidden[1].bias; relu = true)
+    linear!(h2, h1, weights.fine_matcher_hidden[2].weight, weights.fine_matcher_hidden[2].bias; relu = true)
+    linear!(h1, h2, weights.fine_matcher_hidden[3].weight, weights.fine_matcher_hidden[3].bias; relu = true)
+    linear!(h2, h1, weights.fine_matcher_hidden[4].weight, weights.fine_matcher_hidden[4].bias; relu = true)
+
+    logits = Matrix{Float32}(undef, 64, n_matches)
+    linear!(logits, h2, weights.fine_matcher_out.weight, weights.fine_matcher_out.bias; relu = false)
+
+    # Softmax(3 * logits) over 8x8 offsets (dx, dy in -4:3, dx fastest) -> expectation + max confidence
+    kept_x1 = Float32[]
+    kept_y1 = Float32[]
+    kept_x2 = Float32[]
+    kept_y2 = Float32[]
+    kept_conf = Float32[]
+    probs = Vector{Float32}(undef, 64)
+
+    @inbounds for i in 1:n_matches
+        max_l = -Inf32
+        for c in 1:64
+            v = 3.0f0 * logits[c, i]
+            logits[c, i] = v
+            if v > max_l
+                max_l = v
+            end
+        end
+        sum_e = 0.0f0
+        for c in 1:64
+            e = exp(logits[c, i] - max_l)
+            probs[c] = e
+            sum_e += e
+        end
+        inv_s = 1.0f0 / sum_e
+        conf = 0.0f0
+        dx_exp = 0.0f0
+        dy_exp = 0.0f0
+        for dy in 0:7, dx in 0:7
+            c = 1 + dx + 8 * dy
+            p = probs[c] * inv_s
+            if p > conf
+                conf = p
+            end
+            dx_exp += Float32(dx - 4) * p
+            dy_exp += Float32(dy - 4) * p
+        end
+
+        if conf > confidence_threshold
+            ia = Int(idx_a[i])
+            ib = Int(idx_b[i])
+            sc = scales_a[ia]
+            push!(kept_x1, kpts_a[1, ia] + dx_exp * sc + 1.0f0)
+            push!(kept_y1, kpts_a[2, ia] + dy_exp * sc + 1.0f0)
+            push!(kept_x2, kpts_b[1, ib] + 1.0f0)
+            push!(kept_y2, kpts_b[2, ib] + 1.0f0)
+            push!(kept_conf, conf)
+        end
+    end
+
+    m = length(kept_conf)
+    pts_a = Matrix{Float32}(undef, 2, m)
+    pts_b = Matrix{Float32}(undef, 2, m)
+    @inbounds for i in 1:m
+        pts_a[1, i] = kept_x1[i]
+        pts_a[2, i] = kept_y1[i]
+        pts_b[1, i] = kept_x2[i]
+        pts_b[2, i] = kept_y2[i]
+    end
+    return CoordinateMatches(pts_a, pts_b, kept_conf)
+end
+
+function match_images(
+    matcher::PreparedModel{XFeatStar,CPU,FP32,XFeatWeights},
+    image_a::Union{AbstractMatrix{<:Real},ImageTensor},
+    image_b::Union{AbstractMatrix{<:Real},ImageTensor},
+)::CoordinateMatches{Matrix{Float32},Vector{Float32}}
+    img_a = _to_whcb_f32(image_a)
+    img_b = _to_whcb_f32(image_b)
+
+    kpts_a, descs_a, scales_a = _xfeat_dense_extract(
+        matcher.weights,
+        img_a,
+        matcher.spec.top_k,
+        matcher.spec.multiscale,
+    )
+    kpts_b, descs_b, _ = _xfeat_dense_extract(
+        matcher.weights,
+        img_b,
+        matcher.spec.top_k,
+        matcher.spec.multiscale,
+    )
+
+    m = size(descs_a, 2)
+    n = size(descs_b, 2)
+    cap = min(m, n)
+    idx_a = Vector{Int32}(undef, cap)
+    idx_b = Vector{Int32}(undef, cap)
+    scores = Vector{Float32}(undef, cap)
+    scratch = Vector{Float32}(undef, 256 * 256 + 4 * max(m, n, 1))
+    n_matches = mnn_tiled!(idx_a, idx_b, scores, descs_a, descs_b, scratch; min_score = -1.0f0)
+
+    return _fine_refine(
+        matcher.weights,
+        kpts_a,
+        descs_a,
+        scales_a,
+        kpts_b,
+        descs_b,
+        idx_a,
+        idx_b,
+        n_matches,
+        matcher.spec.confidence_threshold,
+    )
+end

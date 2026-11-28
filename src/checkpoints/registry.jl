@@ -34,7 +34,7 @@ const _CHECKPOINT_REGISTRY = (
         true,
         "https://github.com/verlab/accelerated_features/blob/e92685f57f8318b18725c5c8c0bd28c7fe188d9a/LICENSE",
         "xfeat",
-        false,
+        true,
     ),
     CheckpointSpec(
         :aliked_n16,
