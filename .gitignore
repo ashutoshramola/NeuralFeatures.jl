@@ -9,6 +9,7 @@ __pycache__/
 tools/oracle/.venv/
 tools/oracle/verlab_ref/
 tools/oracle/lightglue_ref/
+tools/oracle/loftr_ref/
 test/fixtures/downloads/
 .DS_Store
 Thumbs.db

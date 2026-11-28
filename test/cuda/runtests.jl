@@ -455,3 +455,89 @@ end
         GC.gc()
     end
 end
+
+include(joinpath(@__DIR__, "..", "loftr_ops.jl"))
+
+@testset "LoFTR Outdoor CUDA Parity (RTX 4070)" begin
+    CUDA.allowscalar(false)
+    dl_dir = joinpath(@__DIR__, "..", "fixtures", "downloads")
+    loftr_ckpt = joinpath(dl_dir, "loftr_outdoor.safetensors")
+    golden_path = joinpath(dl_dir, "phase3a_golden.safetensors")
+
+    if !(isfile(loftr_ckpt) && isfile(golden_path))
+        @info "Skipping Phase 3A LoFTR CUDA parity tests (downloaded fixtures not present)"
+        @test true
+    else
+        st = NeuralFeatures.SafeTensors
+        sf = st.load_safetensors(golden_path)
+        ctx_fp32 = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = 0); precision = NeuralFeatures.FP32())
+        ctx_mp = NeuralFeatures.InferenceContext(
+            NeuralFeatures.CUDABackend(; device = 0);
+            precision = NeuralFeatures.MixedPrecision(NeuralFeatures.FP16(), NeuralFeatures.FP32()),
+        )
+
+        loftr_gpu = prepare(
+            NeuralFeatures.LoFTR(; variant = :outdoor, match_threshold = 0.2f0);
+            context = ctx_fp32,
+            checkpoint_path = loftr_ckpt,
+        )
+
+        # Case 1: Grayscale 128x160
+        img1_a = st.read_tensor(sf, "loftr_case1_img_a")::Array{Float32,4}
+        img1_b = st.read_tensor(sf, "loftr_case1_img_b")::Array{Float32,4}
+        it1_a_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img1_a), :WHCB)
+        it1_b_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img1_b), :WHCB)
+
+        cm1_dev = match_images(loftr_gpu, NeuralFeatures.ImageTensor(img1_a, :WHCB), NeuralFeatures.ImageTensor(img1_b, :WHCB))
+        @test cm1_dev.keypoints_a isa CUDA.CuMatrix{Float32}
+        @test cm1_dev.keypoints_b isa CUDA.CuMatrix{Float32}
+        @test cm1_dev.scores isa CUDA.CuVector{Float32}
+        cm1 = NeuralFeatures.to_host(cm1_dev)
+        pt_k0_1 = st.read_tensor(sf, "loftr_case1_mkpts0_f")::Matrix{Float32}
+        pt_k1_1 = st.read_tensor(sf, "loftr_case1_mkpts1_f")::Matrix{Float32}
+        pt_conf_1 = st.read_tensor(sf, "loftr_case1_mconf")::Vector{Float32}
+        @test size(cm1.keypoints_a) == size(pt_k0_1)
+        @test maximum(abs.((cm1.keypoints_a .- 1.0f0) .- pt_k0_1)) < 1.0f-4
+        @test maximum(abs.((cm1.keypoints_b .- 1.0f0) .- pt_k1_1)) < 1.0f-3
+        @test isapprox(cm1.scores, pt_conf_1; atol = 5f-4, rtol = 5f-4)
+
+        ws1 = NeuralFeatures.workspace(loftr_gpu; height = 128, width = 160, batch = 1)
+        cm1_zero = NeuralFeatures.to_host(NeuralFeatures.match_images!(ws1, loftr_gpu, it1_a_dev, it1_b_dev))
+        @test cm1_zero.keypoints_a == cm1.keypoints_a
+        @test isapprox(cm1_zero.keypoints_b, cm1.keypoints_b; atol = 1f-5, rtol = 1f-5)
+        @test isapprox(cm1_zero.scores, cm1.scores; atol = 1f-5, rtol = 1f-5)
+
+        # Case 2: Unequal non-square RGB (128x192 vs 160x128)
+        img2_a = st.read_tensor(sf, "loftr_case2_img_a")::Array{Float32,4}
+        img2_b = st.read_tensor(sf, "loftr_case2_img_b")::Array{Float32,4}
+        cm2 = NeuralFeatures.to_host(match_images(loftr_gpu, NeuralFeatures.ImageTensor(img2_a, :WHCB), NeuralFeatures.ImageTensor(img2_b, :WHCB)))
+        pt_k0_2 = st.read_tensor(sf, "loftr_case2_mkpts0_f")::Matrix{Float32}
+        pt_k1_2 = st.read_tensor(sf, "loftr_case2_mkpts1_f")::Matrix{Float32}
+        pt_conf_2 = st.read_tensor(sf, "loftr_case2_mconf")::Vector{Float32}
+        @test size(cm2.keypoints_a) == size(pt_k0_2)
+        @test maximum(abs.((cm2.keypoints_a .- 1.0f0) .- pt_k0_2)) < 1.0f-4
+        @test maximum(abs.((cm2.keypoints_b .- 1.0f0) .- pt_k1_2)) < 1.0f-3
+        @test isapprox(cm2.scores, pt_conf_2; atol = 5f-4, rtol = 5f-4)
+
+        # Case 3: Flat constant (96x96) -> empty
+        img3_a = st.read_tensor(sf, "loftr_case3_img_a")::Array{Float32,4}
+        img3_b = st.read_tensor(sf, "loftr_case3_img_b")::Array{Float32,4}
+        cm3 = NeuralFeatures.to_host(match_images(loftr_gpu, NeuralFeatures.ImageTensor(img3_a, :WHCB), NeuralFeatures.ImageTensor(img3_b, :WHCB)))
+        @test size(cm3.keypoints_a) == (2, 0)
+        @test size(cm3.keypoints_b) == (2, 0)
+        @test isempty(cm3.scores)
+
+        # MixedPrecision(FP16, FP32)
+        loftr_mp = prepare(
+            NeuralFeatures.LoFTR(; variant = :outdoor, match_threshold = 0.2f0);
+            context = ctx_mp,
+            checkpoint_path = loftr_ckpt,
+        )
+        cm1_mp = NeuralFeatures.to_host(match_images(loftr_mp, it1_a_dev, it1_b_dev))
+        @test size(cm1_mp.keypoints_a, 2) >= round(Int, 0.9 * size(pt_k0_1, 2))
+        @test maximum(abs.(cm1_mp.scores)) <= 1.0f0
+
+        sf = nothing
+        GC.gc()
+    end
+end

@@ -211,6 +211,37 @@ end
         end
     end
 
+    @testset "LoFTR CPU Operators & Matcher JET Analysis" begin
+        f4 = rand(Float32, 4, 4, 8, 1)
+        packed = Matrix{Float32}(undef, 8, 16)
+        q = rand(Float32, 8, 16)
+        k = rand(Float32, 8, 16)
+        v = rand(Float32, 8, 16)
+        out = similar(q)
+        kv = Array{Float32,3}(undef, 2, 2, 4)
+        ksum = Matrix{Float32}(undef, 2, 4)
+        z = Matrix{Float32}(undef, 4, 16)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.loftr_pack_posenc2d!(packed, f4)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.loftr_pack_posenc2d!(packed, f4)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.loftr_elu_plus_one!(out, q)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.loftr_elu_plus_one!(out, q)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.loftr_linear_attention!(out, q, k, v, kv, ksum, z; num_heads = 4)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.loftr_linear_attention!(out, q, k, v, kv, ksum, z; num_heads = 4)
+
+        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
+        loftr_ckpt = joinpath(dl_dir, "loftr_outdoor.safetensors")
+        if isfile(loftr_ckpt)
+            loftr = NeuralFeatures.prepare(NeuralFeatures.LoFTR(); checkpoint_path = loftr_ckpt)
+            img = rand(Float32, 64, 64)
+            it = NeuralFeatures.ImageTensor(img)
+            ws_loftr = NeuralFeatures.workspace(loftr; height = 64, width = 64, batch = 1)
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_loftr, loftr, it, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_loftr, loftr, it, it)
+        end
+    end
+
     @testset "SafeTensors Reader JET Analysis" begin
         mktempdir() do dir
             try

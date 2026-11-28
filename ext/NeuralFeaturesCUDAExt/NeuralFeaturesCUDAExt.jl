@@ -11,9 +11,11 @@ include("spatial.jl")
 include("selection.jl")
 include("transformer.jl")
 include("deform_conv.jl")
+include("loftr_ops.jl")
 include("xfeat.jl")
 include("superpoint.jl")
 include("lightglue.jl")
 include("aliked.jl")
+include("loftr.jl")
 
 end

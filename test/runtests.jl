@@ -31,5 +31,7 @@ using NeuralFeatures
     include("lightglue_parity.jl")
     include("aliked_ops.jl")
     include("aliked_parity.jl")
+    include("loftr_ops.jl")
+    include("loftr_parity.jl")
     include("geometry.jl")
 end
