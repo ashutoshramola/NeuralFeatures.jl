@@ -1,7 +1,7 @@
 name = "NeuralFeatures"
 uuid = "59d8da60-a339-4b42-a260-8109a86aaa41"
 authors = ["Ashutosh Ramola <ashutosh.ramola@outlook.com>"]
-version = "0.1.0-DEV"
+version = "0.1.0"
 
 [deps]
 Artifacts = "56f22d72-fd6d-98f1-02f0-08ddc0907c33"

@@ -94,6 +94,19 @@ const NF = NeuralFeatures
             @test_throws ErrorException NF.resolve_checkpoint(xf_ckpt; path = fake, verify_hash = true)
             @test NF.resolve_checkpoint(xf_ckpt; path = fake, verify_hash = false) == fake
         end
+
+        artifacts_toml = normpath(joinpath(@__DIR__, "..", "Artifacts.toml"))
+        @test isfile(artifacts_toml)
+        meta = NF.Artifacts.load_artifacts_toml(artifacts_toml)
+        for spec in all_ckpts
+            if spec.artifact_name === nothing
+                @test spec.id in (:superpoint, :eloftr_outdoor)
+            else
+                @test haskey(meta, spec.artifact_name)
+                @test NF.Artifacts.artifact_hash(spec.artifact_name, artifacts_toml) !== nothing
+                @test get(meta[spec.artifact_name], "lazy", false) === true
+            end
+        end
     end
 
     @testset "to_host & Result Containers" begin

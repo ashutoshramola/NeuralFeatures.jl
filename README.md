@@ -17,39 +17,37 @@ The implemented neural models run on CPU and NVIDIA CUDA. CPU uses FP32. CUDA al
 
 ## Model checkpoints
 
-Pass local SafeTensors paths to `prepare`. The registry validates the checkpoint digest and records its source and terms. Use `NeuralFeatures.checkpoint_info(id)` to inspect a checkpoint, or `NeuralFeatures.checkpoints()` to list the registry.
+All commercial / permissively licensed checkpoints are hosted lazily via [`Artifacts.toml`](Artifacts.toml) (`checkpoints-v0.1.0`), so `prepare(NF.XFeat())` automatically downloads and SHA-256 verifies weights on first use (no manual path required). You can also pass an explicit `checkpoint_path`, which is required for non-commercial (`:superpoint`) or registration-gated (`:eloftr_outdoor`) weights. Use `NeuralFeatures.checkpoint_info(id)` to inspect provenance and terms.
 
-| Model | Checkpoint ID | Output or role | Registry license |
-| --- | --- | --- | --- |
-| XFeat / XFeat\* | `:xfeat` | Sparse features / semi-dense matches | Apache-2.0 |
-| ALIKED-N16 | `:aliked_n16` | 128-D sparse descriptors | BSD-3-Clause |
-| SuperPoint | `:superpoint` | 256-D sparse descriptors | Magic Leap non-commercial terms |
-| LightGlue | `:lightglue_aliked`, `:lightglue_superpoint` | Sparse feature matching | Apache-2.0; pairing with SuperPoint requires its separate checkpoint |
-| LoFTR Outdoor | `:loftr_outdoor` | Semi-dense coordinate matches | Apache-2.0 |
-| EfficientLoFTR Outdoor | `:eloftr_outdoor` | Registry entry; implementation pending | Registration terms |
-| TinyRoMa Outdoor | `:tiny_roma` | Dense warp | MIT |
-| RoMa Outdoor | `:roma_outdoor` | Dense warp with DINOv2 and VGG19-BN | MIT; includes Apache-2.0 DINOv2 weights |
+| Model | Checkpoint ID | Lazy Artifact | Output or role | Registry license |
+| --- | --- | --- | --- | --- |
+| XFeat / XFeat\* | `:xfeat` | Yes | Sparse features / semi-dense matches | Apache-2.0 |
+| ALIKED-N16 | `:aliked_n16` | Yes | 128-D sparse descriptors | BSD-3-Clause |
+| SuperPoint | `:superpoint` | Manual | 256-D sparse descriptors | Magic Leap non-commercial terms |
+| LightGlue | `:lightglue_aliked`, `:lightglue_superpoint` | Yes | Sparse feature matching | Apache-2.0; pairing with SuperPoint requires its separate checkpoint |
+| LoFTR Outdoor | `:loftr_outdoor` | Yes | Semi-dense coordinate matches | Apache-2.0 |
+| EfficientLoFTR Outdoor | `:eloftr_outdoor` | Manual | Registry entry; implementation pending | Registration terms |
+| TinyRoMa Outdoor | `:tiny_roma` | Yes | Dense warp | MIT |
+| RoMa Outdoor | `:roma_outdoor` | Yes | Dense warp with DINOv2 and VGG19-BN | MIT; includes Apache-2.0 DINOv2 weights |
 
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for checkpoint provenance and terms.
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the documentation under [`docs/`](docs/architecture.md) ([architecture](docs/architecture.md), [coordinates](docs/coordinates.md), [checkpoints](docs/checkpoints.md)).
 
 ## Quick start
 
-Run the examples from an environment with `NeuralFeatures` installed. Set the two checkpoint paths to your local converted files. The sample grayscale matrices use `(height, width)` and intensities in `[0, 1]`. For ordinary numeric RGB arrays, use `NF.ImageTensor(rgb, :HWC)`.
+Commercial checkpoints download automatically on first call; set `checkpoint_path` only if overriding locally. The sample grayscale matrices use `(height, width)` and intensities in `[0, 1]`. For ordinary numeric RGB arrays, use `NF.ImageTensor(rgb, :HWC)`.
 
 ### CPU
 
 ```julia
 import NeuralFeatures as NF
 
-xfeat_path = "xfeat.safetensors"
-tiny_path = "tiny_roma_v1_outdoor.safetensors"
 img_a = rand(Float32, 480, 640)
 img_b = circshift(img_a, (4, 12))
 
-xfeat = NF.prepare(NF.XFeat(); checkpoint_path=xfeat_path)
+xfeat = NF.prepare(NF.XFeat())
 features = NF.extract(xfeat, img_a)
 
-star = NF.prepare(NF.XFeatStar(); checkpoint_path=xfeat_path)
+star = NF.prepare(NF.XFeatStar())
 matches = NF.match_images(star, img_a, img_b)
 ```
 
@@ -64,7 +62,7 @@ using CUDA, cuDNN
 
 CUDA.allowscalar(false)
 ctx = NF.InferenceContext(NF.CUDABackend(; device=0); precision=NF.FP32())
-star_gpu = NF.prepare(NF.XFeatStar(); context=ctx, checkpoint_path=xfeat_path)
+star_gpu = NF.prepare(NF.XFeatStar(); context=ctx)
 matches_gpu = NF.match_images(star_gpu, img_a, img_b)
 matches_cpu = NF.to_host(matches_gpu)
 ```
@@ -87,13 +85,13 @@ matches = NF.match_images(star, gray, rgb)
 ```julia
 policy = NF.AdaptivePipeline(NF.XFeatStar(), NF.TinyRoMa();
     geometry=:homography, min_inliers=30, min_coverage=0.15f0, dense_samples=2000)
-cascade = NF.prepare(policy; checkpoint_path=(fast=xfeat_path, fallback=tiny_path))
+cascade = NF.prepare(policy)
 
 ws = NF.workspace(cascade; height=size(img_a, 1), width=size(img_a, 2))
 matches = NF.match_images!(ws, cascade, img_a, img_b)
 ```
 
-The cascade accepts the fast stage when both verification thresholds are met. Otherwise it runs the fallback and samples coordinate matches from any dense warp. A nested `FeaturePipeline` accepts a checkpoint tuple such as `(fast=(extractor=path_a, matcher=path_b), fallback=tiny_path)`. You can also call `NF.prepare(prepared_fast, prepared_fallback; geometry=:homography)` when both stages share an inference context.
+The cascade accepts the fast stage when both verification thresholds are met. Otherwise it runs the fallback and samples coordinate matches from any dense warp. To override paths explicitly, pass `(fast=path_a, fallback=path_b)` (or nested `(fast=(extractor=path_a, matcher=path_b), fallback=tiny_path)` for `FeaturePipeline`). You can also call `NF.prepare(prepared_fast, prepared_fallback; geometry=:homography)` when both stages share an inference context.
 
 ### Geometric verification
 

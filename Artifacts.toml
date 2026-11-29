@@ -1,0 +1,55 @@
+[aliked_n16]
+git-tree-sha1 = "e1890b49f06188d96005ad2d255b777cebd34f7b"
+lazy = true
+
+    [[aliked_n16.download]]
+    sha256 = "a23457ad6e9ffade1b5ec9225237f28d3a64bf6b83ff2615ec830c9a86284c12"
+    url = "https://github.com/ashutoshramola/NeuralFeatures.jl/releases/download/checkpoints-v0.1.0/aliked_n16.tar.gz"
+
+[lightglue_aliked]
+git-tree-sha1 = "3b752c496dddbb735770db2a4a15ebf4694f7df5"
+lazy = true
+
+    [[lightglue_aliked.download]]
+    sha256 = "fa1ce9dba6782fd53b0b300c5c5502ff3e21973c30e2b87c72120b3af68001c8"
+    url = "https://github.com/ashutoshramola/NeuralFeatures.jl/releases/download/checkpoints-v0.1.0/lightglue_aliked.tar.gz"
+
+[lightglue_superpoint]
+git-tree-sha1 = "a3e8e7c2109b2875230652bb557f85ba5862b60a"
+lazy = true
+
+    [[lightglue_superpoint.download]]
+    sha256 = "901f07b35b6d8facd125249bc7bf3d861a33d376db65e4f7f1eeb6c6ad1779f2"
+    url = "https://github.com/ashutoshramola/NeuralFeatures.jl/releases/download/checkpoints-v0.1.0/lightglue_superpoint.tar.gz"
+
+[loftr_outdoor]
+git-tree-sha1 = "ba9c0154cca565edaf445ca86214b5516af120c1"
+lazy = true
+
+    [[loftr_outdoor.download]]
+    sha256 = "7aa8177fdb0e68673f39a2b1159c2794888a24e3e6b2676c5ec971c4a45e8a3b"
+    url = "https://github.com/ashutoshramola/NeuralFeatures.jl/releases/download/checkpoints-v0.1.0/loftr_outdoor.tar.gz"
+
+[roma_outdoor]
+git-tree-sha1 = "e1cc4ba074918f7a94c71b4a4d9f50492978ec82"
+lazy = true
+
+    [[roma_outdoor.download]]
+    sha256 = "7f5bedb73e0c8ef5d780164b69d3d2523fa5c9e2e070fa07bcf202a76d8e763b"
+    url = "https://github.com/ashutoshramola/NeuralFeatures.jl/releases/download/checkpoints-v0.1.0/roma_outdoor.tar.gz"
+
+[tiny_roma]
+git-tree-sha1 = "1ceb706c1b352b8a7236ce5505842b88d42e530d"
+lazy = true
+
+    [[tiny_roma.download]]
+    sha256 = "c0e93e0f92cb34375943efe75f22c416d1e465f360ca1cec7ba5c72756adfbaa"
+    url = "https://github.com/ashutoshramola/NeuralFeatures.jl/releases/download/checkpoints-v0.1.0/tiny_roma.tar.gz"
+
+[xfeat]
+git-tree-sha1 = "3792f583dcb29ea10db698210bfccd18c1a1aff1"
+lazy = true
+
+    [[xfeat.download]]
+    sha256 = "c316117080673bd3a6c67bf9bab60b874f4341c845f4dcd9f6b8981657fbb184"
+    url = "https://github.com/ashutoshramola/NeuralFeatures.jl/releases/download/checkpoints-v0.1.0/xfeat.tar.gz"
