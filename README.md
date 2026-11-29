@@ -34,15 +34,16 @@ See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the documentation under
 
 ## Quick start
 
-Commercial checkpoints download automatically on first call; set `checkpoint_path` only if overriding locally. The sample grayscale matrices use `(height, width)` and intensities in `[0, 1]`. For ordinary numeric RGB arrays, use `NF.ImageTensor(rgb, :HWC)`.
+Commercial checkpoints download automatically on first call via `LazyArtifacts`; pass `checkpoint_path` only when overriding locally or using restricted weights. Examples below load real photographs via `FileIO` + `ImageCore`; without `ImageCore`, pass a plain grayscale `Matrix{Float32}` `(H, W)` in `[0, 1]` or wrap RGB arrays with `NF.ImageTensor(rgb, :HWC)`.
 
 ### CPU
 
 ```julia
+using FileIO, ImageCore
 import NeuralFeatures as NF
 
-img_a = rand(Float32, 480, 640)
-img_b = circshift(img_a, (4, 12))
+img_a = load("view1.jpg")
+img_b = load("view2.jpg")
 
 xfeat = NF.prepare(NF.XFeat())
 features = NF.extract(xfeat, img_a)
@@ -67,17 +68,17 @@ matches_gpu = NF.match_images(star_gpu, img_a, img_b)
 matches_cpu = NF.to_host(matches_gpu)
 ```
 
-### ImageCore
+### Grayscale and zero-dependency arrays
 
-Add `ImageCore` to your application environment to pass grayscale and RGB color matrices directly.
+`ImageCore` grayscale (`Gray`) and RGB (`AbstractRGB`) matrices work directly, as do plain numeric arrays without `ImageCore`:
 
 ```julia
-using ImageCore
+gray_a = Gray.(img_a)
+features_gray = NF.extract(xfeat, gray_a)
 
-gray = Gray{N0f8}.(img_a)
-rgb = map(v -> RGB{N0f8}(v, v, v), img_b)
-features = NF.extract(xfeat, gray)
-matches = NF.match_images(star, gray, rgb)
+# Zero-dependency numeric array form (H, W, 3) in [0, 1]:
+rgb_f32 = Float32.(permutedims(channelview(float32.(img_a)), (2, 3, 1)))
+features_tensor = NF.extract(xfeat, NF.ImageTensor(rgb_f32, :HWC))
 ```
 
 ### Adaptive matching
@@ -141,7 +142,8 @@ Matches from the resized and flipped pairs are mapped back into the original ima
 ### One query against a gallery
 
 ```julia
-gallery = [img_b, circshift(img_a, (8, 0))]
+img_c = load("view3.jpg")
+gallery = [img_b, img_c]
 results = NF.match_many(star, img_a, gallery)
 
 cache = NF.FeatureCache(star; max_entries=64)
