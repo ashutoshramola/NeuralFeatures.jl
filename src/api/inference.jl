@@ -112,9 +112,28 @@ end
 """
     sample_matches(warp::DenseWarp; num_samples::Int = 5000, threshold::Real = 0.0f0) -> CoordinateMatches
 
-Sample discrete [`CoordinateMatches`](@ref) from a [`DenseWarp`](@ref) field.
+Sample up to `num_samples` correspondences from a [`DenseWarp`](@ref).
+Keep finite targets within image B's pixel footprint whose confidence is
+strictly above the threshold. Prefer the best candidate per occupied bin of
+an up-to-16×16 source partition, then fill the remaining slots by confidence.
+Return [`CoordinateMatches`](@ref) in descending confidence order, using source
+raster order to break ties. Outputs stay on the device of the input warp.
 """
 function sample_matches(warp::DenseWarp; num_samples::Int = 5000, threshold::Real = 0.0f0)
     num_samples > 0 || throw(ArgumentError("num_samples must be positive, got $num_samples"))
-    error("`sample_matches` is scheduled for Phase 3+.")
+    isfinite(threshold) && 0 <= threshold <= 1 ||
+        throw(ArgumentError("sample threshold must be finite and in [0, 1]"))
+    _dense_warp_shape(warp)
+    return _sample_dense_warp(warp, num_samples, Float32(threshold))
+end
+
+_sample_dense_warp(warp::DenseWarp{<:Array,<:Array}, n::Int, threshold::Float32) =
+    _sample_matches_cpu(warp, n, threshold)
+
+function _sample_dense_warp(warp::DenseWarp, n::Int, threshold::Float32)
+    ext = _cuda_ext()
+    if ext !== nothing && (warp.warp isa ext.CUDA.AnyCuArray || warp.confidence isa ext.CUDA.AnyCuArray)
+        return Base.invokelatest(ext.sample_matches_cuda, warp, n, threshold)
+    end
+    return _sample_matches_cpu(warp, n, threshold)
 end

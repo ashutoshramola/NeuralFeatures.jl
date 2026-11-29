@@ -33,5 +33,7 @@ using NeuralFeatures
     include("aliked_parity.jl")
     include("loftr_ops.jl")
     include("loftr_parity.jl")
+    include("tiny_roma_ops.jl")
+    include("tiny_roma_parity.jl")
     include("geometry.jl")
 end

@@ -242,6 +242,31 @@ end
         end
     end
 
+    @testset "TinyRoMa & DenseWarp CPU JET Analysis" begin
+        dw = NeuralFeatures.DenseWarp(ones(Float32, 2, 16, 16), fill(0.5f0, 16, 16), (32, 32), (32, 32))
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.sample_matches(dw; num_samples = 64, threshold = 0.1f0)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.sample_matches(dw; num_samples = 64, threshold = 0.1f0)
+
+        fa = rand(Float32, 8, 8, 4, 1)
+        fb = rand(Float32, 8, 8, 4, 1)
+        w_out = Array{Float32,4}(undef, 8, 8, 2, 1)
+        cbuf = Matrix{Float32}(undef, 64, 64)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.tiny_roma_corr_pos_embed!(w_out, fa, fb, cbuf; exact_softmax = false)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.tiny_roma_corr_pos_embed!(w_out, fa, fb, cbuf; exact_softmax = false)
+
+        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
+        tr_ckpt = joinpath(dl_dir, "tiny_roma_v1_outdoor.safetensors")
+        if isfile(tr_ckpt)
+            tr = NeuralFeatures.prepare(NeuralFeatures.TinyRoMa(); checkpoint_path = tr_ckpt)
+            img = rand(Float32, 64, 64, 3)
+            it = NeuralFeatures.ImageTensor(img, :HWC)
+            ws_tr = NeuralFeatures.workspace(tr; height = 64, width = 64, batch = 1)
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_tr, tr, it, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_tr, tr, it, it)
+        end
+    end
+
     @testset "SafeTensors Reader JET Analysis" begin
         mktempdir() do dir
             try

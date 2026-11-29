@@ -181,15 +181,17 @@ struct EfficientLoFTR <: AbstractImageMatcherSpec
 end
 
 """
-    TinyRoMa(; variant::Symbol = :outdoor)
+    TinyRoMa(; variant::Symbol = :outdoor, exact_softmax::Bool = false)
 
 Specification for Tiny RoMa dense matching using the lightweight XFeat backbone.
+Set `exact_softmax=true` to use every target location in the coarse coordinate expectation.
 """
 struct TinyRoMa <: AbstractImageMatcherSpec
     variant::Symbol
-    function TinyRoMa(; variant::Symbol = :outdoor)
+    exact_softmax::Bool
+    function TinyRoMa(; variant::Symbol = :outdoor, exact_softmax::Bool = false)
         variant in (:outdoor,) || throw(ArgumentError("Unsupported TinyRoMa variant: $variant"))
-        return new(variant)
+        return new(variant, exact_softmax)
     end
 end
 
@@ -355,7 +357,14 @@ end
 """
     DenseWarp{W<:AbstractArray{Float32,3}, C<:AbstractMatrix{Float32}}
 
-Dense bidirectional or unidirectional warp field `(2, W_grid, H_grid)` and confidence grid `(W_grid, H_grid)`.
+Dense A→B correspondence field. At source grid cell `(i, j)`, `warp[:, i, j]`
+stores the absolute target position `(x_b, y_b)` in 1-based pixel-center
+coordinates in image B. The warp has shape `(2, W_grid, H_grid)` and
+`confidence` has shape `(W_grid, H_grid)` with values in `[0, 1]`.
+
+`size_a = (H_a, W_a)` and `size_b = (H_b, W_b)` are the original image sizes.
+Source grid cells span the pixel footprint of A. The x coordinate of cell
+`i` is `0.5 + (i - 0.5) * W_a / W_grid`, with the analogous formula for y.
 """
 struct DenseWarp{W<:AbstractArray{Float32,3}, C<:AbstractMatrix{Float32}}
     warp::W

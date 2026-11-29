@@ -541,3 +541,96 @@ include(joinpath(@__DIR__, "..", "loftr_ops.jl"))
         GC.gc()
     end
 end
+
+include(joinpath(@__DIR__, "..", "tiny_roma_ops.jl"))
+
+@testset "TinyRoMa Outdoor CUDA Parity & DenseWarp (RTX 4070)" begin
+    CUDA.allowscalar(false)
+    dl_dir = joinpath(@__DIR__, "..", "fixtures", "downloads")
+    tr_ckpt = joinpath(dl_dir, "tiny_roma_v1_outdoor.safetensors")
+    golden_path = joinpath(dl_dir, "phase3b_golden.safetensors")
+
+    if !(isfile(tr_ckpt) && isfile(golden_path))
+        @info "Skipping Phase 3B TinyRoMa CUDA parity tests (downloaded fixtures not present)"
+        @test true
+    else
+        st = NeuralFeatures.SafeTensors
+        sf = st.load_safetensors(golden_path)
+        ctx_fp32 = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = 0); precision = NeuralFeatures.FP32())
+        ctx_mp = NeuralFeatures.InferenceContext(
+            NeuralFeatures.CUDABackend(; device = 0);
+            precision = NeuralFeatures.MixedPrecision(NeuralFeatures.FP16(), NeuralFeatures.FP32()),
+        )
+
+        tr_gpu = prepare(
+            NeuralFeatures.TinyRoMa(; variant = :outdoor, exact_softmax = false);
+            context = ctx_fp32,
+            checkpoint_path = tr_ckpt,
+        )
+
+        # Case 1: RGB 128x160
+        img1_a = st.read_tensor(sf, "tiny_case1_img_a")::Array{Float32,4}
+        img1_b = st.read_tensor(sf, "tiny_case1_img_b")::Array{Float32,4}
+        it1_a_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img1_a), :WHCB)
+        it1_b_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img1_b), :WHCB)
+
+        dw1_dev = match_images(tr_gpu, NeuralFeatures.ImageTensor(img1_a, :WHCB), NeuralFeatures.ImageTensor(img1_b, :WHCB))
+        @test dw1_dev.warp isa CUDA.CuArray{Float32,3}
+        @test dw1_dev.confidence isa CUDA.CuMatrix{Float32}
+        dw1 = NeuralFeatures.to_host(dw1_dev)
+        pt_warp1 = st.read_tensor(sf, "tiny_case1_warp_px")::Array{Float32,3}
+        pt_conf1 = st.read_tensor(sf, "tiny_case1_conf")::Matrix{Float32}
+        @test maximum(abs.(dw1.warp .- pt_warp1)) < 1.0f-2
+        @test maximum(abs.(dw1.confidence .- pt_conf1)) < 5.0f-4
+
+        ws1 = NeuralFeatures.workspace(tr_gpu; height = 128, width = 160, batch = 1)
+        dw1_zero_dev = NeuralFeatures.match_images!(ws1, tr_gpu, it1_a_dev, it1_b_dev)
+        dw1_zero = NeuralFeatures.to_host(dw1_zero_dev)
+        @test isapprox(dw1_zero.warp, dw1.warp; atol = 1f-5, rtol = 1f-5)
+        @test isapprox(dw1_zero.confidence, dw1.confidence; atol = 1f-5, rtol = 1f-5)
+
+        cm1_dev = NeuralFeatures.sample_matches(dw1_zero_dev; num_samples = 500, threshold = 0.05f0)
+        @test cm1_dev.keypoints_a isa CUDA.CuMatrix{Float32}
+        cm1_h = NeuralFeatures.to_host(cm1_dev)
+        cm1_cpu = NeuralFeatures.sample_matches(dw1_zero; num_samples = 500, threshold = 0.05f0)
+        @test cm1_h.keypoints_a == cm1_cpu.keypoints_a
+        @test cm1_h.keypoints_b == cm1_cpu.keypoints_b
+        @test cm1_h.scores == cm1_cpu.scores
+
+        # Case 2: Unequal non-32-divisible RGB (137x195 vs 150x140)
+        img2_a = st.read_tensor(sf, "tiny_case2_img_a")::Array{Float32,4}
+        img2_b = st.read_tensor(sf, "tiny_case2_img_b")::Array{Float32,4}
+        dw2 = NeuralFeatures.to_host(match_images(tr_gpu, NeuralFeatures.ImageTensor(img2_a, :WHCB), NeuralFeatures.ImageTensor(img2_b, :WHCB)))
+        pt_warp2 = st.read_tensor(sf, "tiny_case2_warp_px")::Array{Float32,3}
+        pt_conf2 = st.read_tensor(sf, "tiny_case2_conf")::Matrix{Float32}
+        @test maximum(abs.(dw2.warp .- pt_warp2)) < 1.0f-2
+        @test maximum(abs.(dw2.confidence .- pt_conf2)) < 5.0f-4
+
+        # Case 3: exact_softmax = true
+        tr_exact_gpu = prepare(
+            NeuralFeatures.TinyRoMa(; variant = :outdoor, exact_softmax = true);
+            context = ctx_fp32,
+            checkpoint_path = tr_ckpt,
+        )
+        dw3 = NeuralFeatures.to_host(match_images(tr_exact_gpu, it1_a_dev, it1_b_dev))
+        pt_warp3 = st.read_tensor(sf, "tiny_case3_warp_px")::Array{Float32,3}
+        pt_conf3 = st.read_tensor(sf, "tiny_case3_conf")::Matrix{Float32}
+        @test maximum(abs.(dw3.warp .- pt_warp3)) < 5.0f-2
+        @test maximum(abs.(dw3.confidence .- pt_conf3)) < 5.0f-4
+
+        # MixedPrecision(FP16, FP32)
+        tr_mp = prepare(
+            NeuralFeatures.TinyRoMa(; variant = :outdoor, exact_softmax = false);
+            context = ctx_mp,
+            checkpoint_path = tr_ckpt,
+        )
+        dw1_mp = NeuralFeatures.to_host(match_images(tr_mp, it1_a_dev, it1_b_dev))
+        @test all(isfinite, dw1_mp.warp) && all(isfinite, dw1_mp.confidence)
+        @test all(c -> 0.0f0 <= c <= 1.0f0, dw1_mp.confidence)
+        @test sum(abs, dw1_mp.confidence .- pt_conf1) / length(pt_conf1) < 2.0f-2
+        @test sum(abs, dw1_mp.warp .- pt_warp1) / length(pt_warp1) < 3.0f0
+
+        sf = nothing
+        GC.gc()
+    end
+end
