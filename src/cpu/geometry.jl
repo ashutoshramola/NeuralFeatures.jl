@@ -2,8 +2,10 @@
     GeometricVerification
 
 Result of geometric verification in original 1-based pixel coordinates. `model`
-is `:homography` or `:fundamental`, and `matrix` maps A to B (homography) or
-satisfies `x_b' * F * x_a = 0` (fundamental matrix). Estimation failure returns
+is `:homography`, `:fundamental`, or `:essential`. The `matrix` maps A to B
+for a homography, obeys `x_b' * F * x_a = 0` in pixels for a fundamental
+matrix, and obeys the same constraint in camera coordinates for an essential
+matrix. All three report inliers using pixel-space errors. Estimation failure returns
 a zero 3×3 matrix and an all-false `inliers` mask. The mask follows input match
 order. `num_inliers` and `inlier_ratio` summarize it, and `coverage` reports
 the smaller of the two occupied image-grid fractions when image sizes are given.
@@ -139,7 +141,7 @@ function _geometry_null_matrix(design::Matrix{Float64})
 end
 
 function _geometry_fit(::Val{:homography}, a::Matrix{Float64}, b::Matrix{Float64},
-                       ta::Matrix{Float64}, tb::Matrix{Float64})
+                       ta::Matrix{Float64}, tb::Matrix{Float64}, weights::Union{Nothing,Vector{Float64}})
     n = size(a, 2)
     if n == 4 && !(_geometry_quad_valid(a) && _geometry_quad_valid(b))
         return nothing
@@ -150,8 +152,9 @@ function _geometry_fit(::Val{:homography}, a::Matrix{Float64}, b::Matrix{Float64
         r = 2i - 1
         row_x = (x, 0.0, -u*x, y, 0.0, -u*y, 1.0, 0.0, -u)
         row_y = (0.0, x, -v*x, 0.0, y, -v*y, 0.0, 1.0, -v)
+        weight = weights === nothing ? 1.0 : weights[i]
         for j in 1:9
-            design[r, j], design[r + 1, j] = row_x[j], row_y[j]
+            design[r, j], design[r + 1, j] = weight * row_x[j], weight * row_y[j]
         end
     end
     h = _geometry_null_matrix(design)
@@ -164,14 +167,15 @@ function _geometry_fit(::Val{:homography}, a::Matrix{Float64}, b::Matrix{Float64
 end
 
 function _geometry_fit(::Val{:fundamental}, a::Matrix{Float64}, b::Matrix{Float64},
-                       ta::Matrix{Float64}, tb::Matrix{Float64})
+                       ta::Matrix{Float64}, tb::Matrix{Float64}, weights::Union{Nothing,Vector{Float64}})
     n = size(a, 2)
     design = Matrix{Float64}(undef, n, 9)
     @inbounds for i in 1:n
         x, y, u, v = a[1, i], a[2, i], b[1, i], b[2, i]
         row = (u*x, v*x, x, u*y, v*y, y, u, v, 1.0)
+        weight = weights === nothing ? 1.0 : weights[i]
         for j in 1:9
-            design[i, j] = row[j]
+            design[i, j] = weight * row[j]
         end
     end
     f = _geometry_null_matrix(design)
@@ -185,12 +189,12 @@ function _geometry_fit(::Val{:fundamental}, a::Matrix{Float64}, b::Matrix{Float6
     return matrix
 end
 
-function _geometry_candidate(model, a, b, indices)
+function _geometry_candidate(model, a, b, indices, weights::Union{Nothing,Vector{Float64}}=nothing)
     na = _geometry_normalize(a, indices)
     na === nothing && return nothing
     nb = _geometry_normalize(b, indices)
     nb === nothing && return nothing
-    matrix = _geometry_fit(model, na[1], nb[1], na[2], nb[2])
+    matrix = _geometry_fit(model, na[1], nb[1], na[2], nb[2], weights)
     matrix === nothing && return nothing
     all(isfinite, matrix) || return nothing
     return _geometry_scoring_matrices(model, matrix)
@@ -244,7 +248,7 @@ end
 function _geometry_score!(mask::Union{Nothing,Vector{Bool}}, model, matrices, a, b, valid, cap)
     cost, n = 0.0, 0
     @inbounds for i in valid
-        err = _geometry_error(model, matrices, a[1, i], a[2, i], b[1, i], b[2, i])
+        err = _geometry_error_at(model, matrices, a, b, i)
         if !isfinite(err)
             err = Inf
         end
@@ -254,6 +258,70 @@ function _geometry_score!(mask::Union{Nothing,Vector{Bool}}, model, matrices, a,
         cost += min(err, cap)
     end
     return cost, n
+end
+
+@inline function _geometry_error_at(model, matrices, a, b, i::Int)
+    @inbounds return _geometry_error(model, matrices, a[1, i], a[2, i], b[1, i], b[2, i])
+end
+
+@inline _geometry_better(c, n, cost, count, minimum_count) =
+    n >= minimum_count && (c < cost || (c == cost && n > count))
+
+function _geometry_local_optimize(model, a, b, valid, best, cost, count, cap, sample_size, lo_iters, rng)
+    inliers, subset, nearby = Int[], Int[], Int[]
+    weights = Float64[]
+    for step in 1:lo_iters
+        empty!(inliers)
+        for i in valid
+            err = _geometry_error_at(model, best, a, b, i)
+            isfinite(err) && err <= cap && push!(inliers, i)
+        end
+        n_subset = min(length(inliers), max(sample_size + 2, 16))
+        # Drawing every inlier always produces the same unweighted fit.
+        if n_subset == length(inliers)
+            candidate = _geometry_candidate(model, a, b, inliers)
+        else
+            resize!(subset, n_subset)
+            _geometry_sample!(subset, inliers, rng)
+            candidate = _geometry_candidate(model, a, b, subset)
+        end
+        improved = false
+        if candidate !== nothing
+            c, n = _geometry_score!(nothing, model, candidate, a, b, valid, cap)
+            if _geometry_better(c, n, cost, count, sample_size)
+                best, cost, count = candidate, c, n
+                improved = true
+            end
+        end
+
+        # Refit from the current winner. The wider cutoff lets nearby
+        # correspondences rejoin the consensus with a small Cauchy weight.
+        if (step == 1 || improved) && isfinite(cap) && cap > 0
+            current = best
+            for _ in 1:3
+                empty!(nearby)
+                empty!(weights)
+                for i in valid
+                    e = _geometry_error_at(model, current, a, b, i) / cap
+                    if e <= 4
+                        push!(nearby, i)
+                        push!(weights, inv(sqrt(1.0 + e)))
+                    end
+                end
+                length(nearby) >= sample_size || break
+                weighted = _geometry_candidate(model, a, b, nearby, weights)
+                weighted === nothing && break
+                current = weighted
+                c, n = _geometry_score!(nothing, model, weighted, a, b, valid, cap)
+                if _geometry_better(c, n, cost, count, sample_size)
+                    best, cost, count = weighted, c, n
+                end
+            end
+        end
+        count <= sample_size && break
+        n_subset == length(inliers) == count && break
+    end
+    return best, cost, count
 end
 
 function _geometry_iteration_limit(limit::Int, n::Int, total::Int, sample_size::Int, confidence::Float64)
@@ -268,12 +336,13 @@ function _geometry_failure(model::Symbol, n::Int)
 end
 
 function _estimate_geometry(model::Val{S}, sample_size::Int, pts_a, pts_b, threshold::Real,
-                            max_iters::Int, confidence::Real, seed::UInt64, refine::Bool) where {S}
+                            max_iters::Int, confidence::Real, seed::UInt64, refine::Bool, lo_iters::Int) where {S}
     size(pts_a, 1) == size(pts_b, 1) == 2 && size(pts_a, 2) == size(pts_b, 2) ||
         throw(DimensionMismatch("correspondence matrices must both have shape (2, M)"))
     tol, conf = Float64(threshold), Float64(confidence)
     isfinite(tol) && tol > 0 || throw(ArgumentError("threshold must be positive and finite"))
     max_iters > 0 || throw(ArgumentError("max_iters must be positive"))
+    lo_iters >= 0 || throw(ArgumentError("lo_iters must be nonnegative"))
     0 < conf < 1 || throw(ArgumentError("confidence must be strictly between zero and one"))
     m = size(pts_a, 2)
     m < sample_size && return _geometry_failure(S, m)
@@ -286,6 +355,7 @@ function _estimate_geometry(model::Val{S}, sample_size::Int, pts_a, pts_b, thres
     end
     length(valid) < sample_size && return _geometry_failure(S, m)
     rng = _SplitMix64(seed)
+    local_rng = _SplitMix64(seed ⊻ UInt64(0xd1b54a32d192ed03))
     sample = Vector{Int}(undef, sample_size)
     best, cost, count = nothing, Inf, 0
     iter, limit, cap = 0, max_iters, abs2(tol)
@@ -295,9 +365,13 @@ function _estimate_geometry(model::Val{S}, sample_size::Int, pts_a, pts_b, thres
         candidate = _geometry_candidate(model, a, b, sample)
         candidate === nothing && continue
         c, n = _geometry_score!(nothing, model, candidate, a, b, valid, cap)
-        if n >= sample_size && (c < cost || (c == cost && n > count))
+        if _geometry_better(c, n, cost, count, sample_size)
             best, cost, count = candidate, c, n
-            limit = _geometry_iteration_limit(limit, n, length(valid), sample_size, conf)
+            if lo_iters > 0 && count > sample_size
+                best, cost, count = _geometry_local_optimize(model, a, b, valid, best, cost, count,
+                                                              cap, sample_size, lo_iters, local_rng)
+            end
+            limit = _geometry_iteration_limit(limit, count, length(valid), sample_size, conf)
         end
     end
     best === nothing && return _geometry_failure(S, m)
@@ -307,7 +381,7 @@ function _estimate_geometry(model::Val{S}, sample_size::Int, pts_a, pts_b, thres
         candidate = _geometry_candidate(model, a, b, findall(mask))
         if candidate !== nothing
             c, n = _geometry_score!(nothing, model, candidate, a, b, valid, cap)
-            if n >= count || c < cost
+            if lo_iters == 0 ? (n >= count || c < cost) : _geometry_better(c, n, cost, count, sample_size)
                 best, count = candidate, n
                 _geometry_score!(mask, model, best, a, b, valid, cap)
             end
@@ -321,36 +395,40 @@ _geometry_points(a::AbstractMatrix{<:Real}) = Matrix{Float64}(_geometry_host(a))
 
 """
     estimate_homography(pts_a, pts_b; threshold=3.0, max_iters=2000,
-                        confidence=0.995, seed=UInt64(0x9e3779b97f4a7c15), refine=true)
+                        confidence=0.995, seed=UInt64(0x9e3779b97f4a7c15), refine=true, lo_iters=10)
 
 Estimate a homography from corresponding columns of two `2×M` matrices of
 original-image pixel coordinates. Uses deterministic MSAC with Hartley-normalized
 four-point DLT and symmetric transfer error. `threshold` is in pixels and
-`confidence` controls the adaptive iteration bound. If `refine` is true, try
-a final DLT fit on all inliers. Nonfinite correspondences are treated as outliers.
+`confidence` controls the adaptive iteration bound. `lo_iters` sets the local
+consensus-sampling and robust refit budget per winning hypothesis. Set it to
+zero for plain MSAC. If `refine` is true, try a final DLT fit on all inliers.
+Nonfinite correspondences are treated as outliers.
 Returns a [`GeometricVerification`](@ref), with a zero matrix if estimation fails.
 """
 function estimate_homography(pts_a::AbstractMatrix{<:Real}, pts_b::AbstractMatrix{<:Real};
                              threshold::Real=3.0, max_iters::Int=2000, confidence::Real=0.995,
-                             seed::UInt64=_GEOMETRY_SEED, refine::Bool=true)
-    return _estimate_geometry(Val(:homography), 4, pts_a, pts_b, threshold, max_iters, confidence, seed, refine)
+                             seed::UInt64=_GEOMETRY_SEED, refine::Bool=true, lo_iters::Int=10)
+    return _estimate_geometry(Val(:homography), 4, pts_a, pts_b, threshold, max_iters, confidence, seed, refine, lo_iters)
 end
 
 """
     estimate_fundamental(pts_a, pts_b; threshold=3.0, max_iters=2000,
-                         confidence=0.995, seed=UInt64(0x9e3779b97f4a7c15), refine=true)
+                         confidence=0.995, seed=UInt64(0x9e3779b97f4a7c15), refine=true, lo_iters=10)
 
 Estimate a rank-two fundamental matrix from corresponding columns of two
 `2×M` matrices of original-image pixel coordinates. Uses deterministic MSAC
 with the Hartley-normalized eight-point algorithm and Sampson error.
 `threshold` is in pixels and `confidence` controls the adaptive iteration bound.
+`lo_iters` sets the local consensus-sampling and robust refit budget per
+winning hypothesis. Set it to zero for plain MSAC.
 If `refine` is true, try a final rank-two fit on all inliers. Nonfinite pairs are
 treated as outliers. Returns a [`GeometricVerification`](@ref), with a zero matrix on failure.
 """
 function estimate_fundamental(pts_a::AbstractMatrix{<:Real}, pts_b::AbstractMatrix{<:Real};
                               threshold::Real=3.0, max_iters::Int=2000, confidence::Real=0.995,
-                              seed::UInt64=_GEOMETRY_SEED, refine::Bool=true)
-    return _estimate_geometry(Val(:fundamental), 8, pts_a, pts_b, threshold, max_iters, confidence, seed, refine)
+                              seed::UInt64=_GEOMETRY_SEED, refine::Bool=true, lo_iters::Int=10)
+    return _estimate_geometry(Val(:fundamental), 8, pts_a, pts_b, threshold, max_iters, confidence, seed, refine, lo_iters)
 end
 
 function _geometry_check_model(model::Symbol)
@@ -368,24 +446,26 @@ end
 """
     verify_matches(matches; model=:fundamental, image_size_a=nothing,
                    image_size_b=image_size_a, threshold=3.0, max_iters=2000,
-                   confidence=0.995, grid=(8, 8), seed=UInt64(0x9e3779b97f4a7c15), refine=true)
+                   confidence=0.995, grid=(8, 8), seed=UInt64(0x9e3779b97f4a7c15), refine=true, lo_iters=10)
 
 Fit the selected geometry to [`CoordinateMatches`](@ref) and return a
 [`GeometricVerification`](@ref). Estimation runs on the CPU, including for
 device-resident input. If both original `(height, width)` sizes are provided,
 coverage is the smaller of the two inlier-grid fractions. Otherwise it is zero.
 Match scores are carried by the original matches and do not weight the fit.
+`lo_iters` controls the local-optimization budget of the selected estimator.
 """
 function verify_matches(matches::CoordinateMatches; model::Symbol=:fundamental,
                         image_size_a::Union{Nothing,Tuple{Int,Int}}=nothing,
                         image_size_b::Union{Nothing,Tuple{Int,Int}}=image_size_a,
                         threshold::Real=3.0, max_iters::Int=2000, confidence::Real=0.995,
-                        grid::Tuple{Int,Int}=(8, 8), seed::UInt64=_GEOMETRY_SEED, refine::Bool=true)
+                        grid::Tuple{Int,Int}=(8, 8), seed::UInt64=_GEOMETRY_SEED,
+                        refine::Bool=true, lo_iters::Int=10)
     _geometry_check_model(model)
     _geometry_check_matches(matches)
     hm = to_host(matches)
     estimate = model === :homography ? estimate_homography : estimate_fundamental
-    result = estimate(hm.keypoints_a, hm.keypoints_b; threshold, max_iters, confidence, seed, refine)
+    result = estimate(hm.keypoints_a, hm.keypoints_b; threshold, max_iters, confidence, seed, refine, lo_iters)
     (image_size_a === nothing || image_size_b === nothing) && return result
     ca = spatial_coverage(hm.keypoints_a, result.inliers, image_size_a; grid)
     cb = spatial_coverage(hm.keypoints_b, result.inliers, image_size_b; grid)

@@ -77,6 +77,11 @@ function _tiny_roma_match_images_cpu(
     )
 
     _tiny_roma_forward_cpu!(ws, weights, img_a_whcb, img_b_whcb, exact_softmax)
+    return _tiny_roma_dense_result_cpu(ws)
+end
+
+function _tiny_roma_dense_result_cpu(ws::TinyRoMaCPUWorkspace)
+    ha, wa, hb, wb = ws.height_a, ws.width_a, ws.height_b, ws.width_b
     warp_out = Array{Float32,3}(undef, 2, wa, ha)
     conf_out = Matrix{Float32}(undef, wa, ha)
     tiny_roma_to_dense_warp!(warp_out, conf_out, ws.flow_up, ws.cert_up, wb, hb)

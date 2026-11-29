@@ -11,6 +11,7 @@ Pure Julia deep-learning feature extraction, image matching, and geometric verif
 | 2 | ALIKED-N16 and SuperPoint extraction, LightGlue with 2D rotary embeddings and adaptive depth and width, and composable `FeaturePipeline` |
 | 3 | LoFTR Outdoor, TinyRoMa Outdoor, and Full RoMa Outdoor. Dense matchers return a `DenseWarp` with deterministic, spatially distributed sampling |
 | 4 | Homography and fundamental-matrix verification, inlier filtering, spatial coverage, `AdaptivePipeline`, and direct ImageCore inference |
+| 5 | Locally optimized RANSAC, calibrated relative pose and AUC metrics, multi-scale and flip inference, and per-image feature caches |
 
 The implemented neural models run on CPU and NVIDIA CUDA. CPU uses FP32. CUDA also supports FP16 or mixed precision where the model's prepared backend supports it.
 
@@ -106,3 +107,49 @@ inlier_matches = NF.filter_inliers(matches, verification)
 ```
 
 Use `:fundamental` for uncalibrated two-view geometry and `:homography` for a planar scene or pure camera rotation. Verification runs on the CPU. Filtering GPU matches keeps the result on the GPU. To sample a dense result directly, call `NF.sample_matches(warp; num_samples=2000, threshold=0.1f0)`.
+
+### Relative pose and metrics
+
+Use the intrinsics for the original pixel coordinates of each calibrated camera.
+These steps take matches from a two-view pair with translation and scene depth.
+
+```julia
+K_a = [600.0 0.0 320.5; 0.0 600.0 240.5; 0.0 0.0 1.0]
+K_b = copy(K_a)
+essential = NF.estimate_essential(matches.keypoints_a, matches.keypoints_b, K_a, K_b;
+    threshold=1.0, lo_iters=10)
+pose = NF.recover_pose(essential, matches, K_a, K_b)
+@show pose.num_inliers pose.R pose.t
+
+# For a dataset, collect the larger of rotation and translation error per pair.
+# Include failed pairs as Inf so they count against recall.
+auc = NF.compute_auc([2.1, 6.3, 12.0, Inf], (5, 10, 20))
+```
+
+`NF.pose_angular_error` reports rotation and translation-direction errors in degrees.
+`NF.homography_corner_error` reports mean corner reprojection error in pixels.
+Set `lo_iters=0` on the geometric estimators or `verify_matches` to disable local optimization.
+
+### Multi-scale matching
+
+```julia
+tta = NF.prepare(star; scales=(1.0, 0.75, 1.25), flip_horizontal=true,
+    merge_radius=2.0, verify=true, geometry=:homography)
+matches_tta = NF.match_images(tta, img_a, img_b)
+```
+
+Matches from the resized and flipped pairs are mapped back into the original images and merged by score. This wrapper also accepts CUDA-prepared matchers and can serve as a stage in an adaptive pipeline.
+
+### One query against a gallery
+
+```julia
+gallery = [img_b, circshift(img_a, (8, 0))]
+results = NF.match_many(star, img_a, gallery)
+
+cache = NF.FeatureCache(star; max_entries=64)
+results = NF.match_many(cache, :query, img_a, [:view_b, :view_c], gallery)
+again = NF.match_cached(cache, :query, img_a, :view_b, img_b)
+@show cache.hits cache.misses
+```
+
+Use stable keys to reuse an encoding across calls. A positive capacity evicts the oldest entry when full. For explicit ownership, call `NF.encode_image(model, image)` and pair snapshots with `NF.match_encoded(model, a, b)`. FeaturePipeline, XFeatStar, LoFTR, TinyRoMa, and RoMa retain per-image features on the prepared model's CPU or CUDA device.

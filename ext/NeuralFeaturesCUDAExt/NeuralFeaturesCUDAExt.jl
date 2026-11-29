@@ -24,5 +24,7 @@ include("loftr.jl")
 include("tiny_roma.jl")
 include("roma.jl")
 include("adaptive.jl")
+include("multiscale.jl")
+include("cache.jl")
 
 end

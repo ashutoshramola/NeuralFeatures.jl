@@ -6,6 +6,11 @@ using NeuralFeatures: NeuralFeatures
 const _ImageCoreMatrix = AbstractMatrix{<:Union{ImageCore.Gray,ImageCore.AbstractRGB}}
 const _NumericImage = Union{AbstractMatrix{<:Real},NeuralFeatures.ImageTensor}
 
+function NeuralFeatures.encode_image(model::NeuralFeatures.PreparedModel{<:NeuralFeatures.AbstractImageMatcherSpec},
+                                     image::_ImageCoreMatrix)
+    return NeuralFeatures.encode_image(model, NeuralFeatures.ImageTensor(image))
+end
+
 """
     ImageTensor(img::AbstractMatrix{<:ImageCore.Gray})
 

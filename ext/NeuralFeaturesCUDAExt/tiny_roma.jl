@@ -338,10 +338,13 @@ function _tiny_roma_match_images_cuda(
         DimensionMismatch("Workspace sized for image B ($(ws.height_b), $(ws.width_b)), got ($hb, $wb)"),
     )
 
-    ped = weights.pedantic
     _tiny_roma_backbone_cuda!(ws.bb_a, weights, img_a)
     _tiny_roma_backbone_cuda!(ws.bb_b, weights, img_b)
+    return _tiny_roma_match_features_cuda(ws, weights, exact_softmax)
+end
 
+function _tiny_roma_match_features_cuda(ws::TinyRoMaCUDAWorkspace, weights::TinyRoMaCUDAWeights, exact_softmax::Bool)
+    ha, wa, hb, wb = ws.height_a, ws.width_a, ws.height_b, ws.width_b
     wpb, hpb = size(ws.bb_b.norm_x, 1), size(ws.bb_b.norm_x, 2)
     w8a, h8a = size(ws.bb_a.feats, 1), size(ws.bb_a.feats, 2)
     w4a, h4a = size(ws.bb_a.b2_1, 1), size(ws.bb_a.b2_1, 2)

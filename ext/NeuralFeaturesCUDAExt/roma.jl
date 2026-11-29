@@ -719,7 +719,7 @@ end
 function _roma_dinov2_proj_cuda!(
     proj16_out::CUDA.CuArray{Float32,4},
     img_c::CUDA.CuArray{T,4},
-    ws::RoMaCUDAWorkspace{T},
+    ws,
     weights::RoMaCUDAWeights{T},
 ) where {T<:Union{Float32,Float16}}
     dino = weights.dinov2
@@ -899,10 +899,6 @@ function _roma_match_images_cuda(
     (ws.coarse_size == spec.coarse_size && ws.upsample_size == spec.upsample_size && ws.upsample == spec.upsample) ||
         throw(ArgumentError("Workspace RoMa resolution config does not match model spec"))
 
-    hc, wc = ws.coarse_size
-    hu, wu = ws.upsample ? ws.upsample_size : ws.coarse_size
-    ped = weights.pedantic
-
     _roma_preprocess_cuda!(ws.in_a_c, ws.in_a_c_f32, img_a, ws.img_a_gpu3, ws.img_a_gpu1, ws.rgb_a_tmp)
     _roma_preprocess_cuda!(ws.in_b_c, ws.in_b_c_f32, img_b, ws.img_b_gpu3, ws.img_b_gpu1, ws.rgb_b_tmp)
 
@@ -910,6 +906,20 @@ function _roma_match_images_cuda(
     _roma_vgg19_proj_cuda!(ws.pyr_b_c, ws.vgg_c, ws.in_b_c, weights)
     _roma_dinov2_proj_cuda!(ws.f1_p16, ws.in_a_c, ws, weights)
     _roma_dinov2_proj_cuda!(ws.f2_p16, ws.in_b_c, ws, weights)
+    if ws.upsample
+        _roma_preprocess_cuda!(ws.in_a_u, ws.in_a_u_f32, img_a, ws.img_a_gpu3, ws.img_a_gpu1, ws.rgb_a_tmp)
+        _roma_preprocess_cuda!(ws.in_b_u, ws.in_b_u_f32, img_b, ws.img_b_gpu3, ws.img_b_gpu1, ws.rgb_b_tmp)
+        _roma_vgg19_proj_cuda!(ws.pyr_a_u, ws.vgg_u, ws.in_a_u, weights)
+        _roma_vgg19_proj_cuda!(ws.pyr_b_u, ws.vgg_u, ws.in_b_u, weights)
+    end
+    return _roma_match_features_cuda(ws, weights)
+end
+
+function _roma_match_features_cuda(ws::RoMaCUDAWorkspace, weights::RoMaCUDAWeights)
+    ha, wa, hb, wb = ws.height_a, ws.width_a, ws.height_b, ws.width_b
+    hc, wc = ws.coarse_size
+    hu, wu = ws.upsample ? ws.upsample_size : ws.coarse_size
+    ped = weights.pedantic
 
     cuda_roma_gp_posterior!(
         ws.gp_post,
@@ -937,11 +947,6 @@ function _roma_match_images_cuda(
     _roma_step_refiner_cuda!(ws.ref_c1, nothing, ws.pyr_a_c.p1, ws.pyr_b_c.p1, weights.refiner1, 1, wc, hc, scale_c, ped)
 
     if ws.upsample
-        _roma_preprocess_cuda!(ws.in_a_u, ws.in_a_u_f32, img_a, ws.img_a_gpu3, ws.img_a_gpu1, ws.rgb_a_tmp)
-        _roma_preprocess_cuda!(ws.in_b_u, ws.in_b_u_f32, img_b, ws.img_b_gpu3, ws.img_b_gpu1, ws.rgb_b_tmp)
-        _roma_vgg19_proj_cuda!(ws.pyr_a_u, ws.vgg_u, ws.in_a_u, weights)
-        _roma_vgg19_proj_cuda!(ws.pyr_b_u, ws.vgg_u, ws.in_b_u, weights)
-
         cuda_resize_bilinear!(ws.ref_u8.flow, ws.ref_c1.flow; align_corners = false)
         cuda_resize_bilinear!(ws.ref_u8.cert, ws.ref_c1.cert; align_corners = false)
 

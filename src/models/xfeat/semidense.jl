@@ -236,19 +236,24 @@ function match_images(
     img_a = _to_whcb_f32(image_a)
     img_b = _to_whcb_f32(image_b)
 
-    kpts_a, descs_a, scales_a = _xfeat_dense_extract(
+    a = _xfeat_dense_extract(
         matcher.weights,
         img_a,
         matcher.spec.top_k,
         matcher.spec.multiscale,
     )
-    kpts_b, descs_b, _ = _xfeat_dense_extract(
+    b = _xfeat_dense_extract(
         matcher.weights,
         img_b,
         matcher.spec.top_k,
         matcher.spec.multiscale,
     )
+    return _xfeat_match_dense_cpu(matcher, a, b)
+end
 
+function _xfeat_match_dense_cpu(matcher, a, b)
+    kpts_a, descs_a, scales_a = a
+    kpts_b, descs_b, _ = b
     m = size(descs_a, 2)
     n = size(descs_b, 2)
     cap = min(m, n)

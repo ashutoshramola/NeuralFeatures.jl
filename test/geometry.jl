@@ -153,6 +153,79 @@ function _test_sampson(f, a, b)
     return (fa[1] * b[1] + fa[2] * b[2] + fa[3])^2 / (sum(abs2, fa[1:2]) + sum(abs2, fb[1:2]))
 end
 
+@testset "Local optimization, calibrated pose and metrics" begin
+    rng = Random.Xoshiro(1247)
+    a, exact_b, _ = _test_stereo_case(rng, 156)
+    angle = 0.09
+    r = [cos(angle) 0 sin(angle); 0 1 0; -sin(angle) 0 cos(angle)]
+    t = [0.4, 0.06, 0.1]
+    ka = [520.0 0 320; 0 515.0 240; 0 0 1]
+    intrinsics_change = [1.12 0 7.0; 0 0.91 21.0; 0 0 1]
+    kb = intrinsics_change * ka
+    b = _test_homography_project(intrinsics_change, exact_b)
+    noisy_a = a .+ 0.035 .* randn(rng, size(a))
+    noisy_b = b .+ 0.035 .* randn(rng, size(b))
+    noisy_b[:, 1:52] .= 100 .+ 350 .* rand(rng, 2, 52)
+    opts = (threshold=0.4, seed=UInt64(302), refine=false)
+    plain = NeuralFeatures.estimate_fundamental(noisy_a, noisy_b; opts..., lo_iters=0)
+    optimized = NeuralFeatures.estimate_fundamental(noisy_a, noisy_b; opts..., lo_iters=10)
+    repeated = NeuralFeatures.estimate_fundamental(noisy_a, noisy_b; opts..., lo_iters=10)
+    cost(v) = sum(min(opts.threshold^2, _test_sampson(v.matrix, noisy_a[:, i], noisy_b[:, i])) for i in axes(a, 2))
+    @test cost(optimized) < cost(plain)
+    @test count(optimized.inliers[53:end]) >= 102
+    @test optimized.matrix == repeated.matrix && optimized.inliers == repeated.inliers
+    @test_throws ArgumentError NeuralFeatures.estimate_homography(a, b; lo_iters=-1)
+    @test_throws ArgumentError NeuralFeatures.estimate_fundamental(a, b; lo_iters=-1)
+
+    e = NeuralFeatures.estimate_essential(noisy_a, noisy_b, ka, kb; threshold=0.4, seed=UInt64(302))
+    @test e.model === :essential && count(e.inliers[53:end]) >= 100
+    es = NeuralFeatures.LinearAlgebra.svdvals(e.matrix)
+    @test es ≈ [inv(sqrt(2)), inv(sqrt(2)), 0.0] atol=1e-12
+    p = NeuralFeatures.recover_pose(e.matrix, noisy_a, noisy_b, ka, kb; mask=e.inliers, is_essential=true)
+    @test p.num_inliers >= 100
+    @test NeuralFeatures.LinearAlgebra.det(p.R) ≈ 1.0
+    @test NeuralFeatures.LinearAlgebra.norm(p.t) ≈ 1.0
+    @test NeuralFeatures.LinearAlgebra.dot(p.t, t) > 0
+    @test maximum(NeuralFeatures.pose_angular_error(p.R, p.t, r, t)) < 0.5
+    cm = NeuralFeatures.CoordinateMatches(Float32.(noisy_a), Float32.(noisy_b), ones(Float32, length(e.inliers)))
+    p2 = NeuralFeatures.recover_pose(e, cm, ka, kb)
+    @test p2.inliers == p.inliers
+    @test maximum(NeuralFeatures.pose_angular_error(p2.R, p2.t, r, t)) < 0.5
+    p3 = NeuralFeatures.recover_pose(optimized, cm, ka, kb)
+    @test maximum(NeuralFeatures.pose_angular_error(p3.R, p3.t, r, t)) < 0.5
+    @test_throws ArgumentError NeuralFeatures.verify_matches(cm; lo_iters=-1)
+    @test_throws ArgumentError NeuralFeatures.estimate_essential(a, b, zeros(3, 3), kb)
+    @test_throws DimensionMismatch NeuralFeatures.estimate_essential(a, b, ka[1:2, :], kb)
+    insufficient = NeuralFeatures.estimate_essential(a[:, 1:7], b[:, 1:7], ka, kb)
+    @test insufficient.num_inliers == 0 && iszero(insufficient.matrix)
+    bad_pose = NeuralFeatures.recover_pose(zeros(3, 3), a, b, ka, kb)
+    @test bad_pose.num_inliers == 0 && bad_pose.R == NeuralFeatures.LinearAlgebra.I
+    none = NeuralFeatures.recover_pose(e.matrix, a, b, ka, kb; is_essential=true, mask=falses(size(a, 2)))
+    @test none.num_inliers == 0 && !any(none.inliers)
+    @test_throws DimensionMismatch NeuralFeatures.recover_pose(e.matrix, a, b, ka, kb; mask=[true])
+
+    identity = Matrix{Float64}(NeuralFeatures.LinearAlgebra.I, 3, 3)
+    shift = [1.0 0 3; 0 1 -4; 0 0 1]
+    undefined = [1.0 0 0; 0 1 0; 1 0 -1]
+    @test NeuralFeatures.homography_corner_error(shift, identity, (20, 34)) == 5.0
+    @test NeuralFeatures.homography_corner_error(-2 .* shift, shift, (20, 34)) == 0.0
+    @test isinf(NeuralFeatures.homography_corner_error(identity, undefined, (20, 34)))
+    nearly_undefined = [1.0 0 0; 0 1 0; 0 0 1e-14]
+    @test isinf(NeuralFeatures.homography_corner_error(nearly_undefined, identity, (20, 34)))
+    @test NeuralFeatures.homography_corner_error(1e-14 .* identity, identity, (20, 34)) ≈ 0.0 atol=1e-12
+    @test isinf(NeuralFeatures.homography_corner_error(identity, fill(NaN, 3, 3), (20, 34)))
+    @test_throws ArgumentError NeuralFeatures.homography_corner_error(identity, shift, (0, 34))
+    @test NeuralFeatures.pose_angular_error(identity, [1, 0, 0], identity, [-1, 0, 0]) == (0.0, 0.0)
+    @test NeuralFeatures.pose_angular_error(identity, zeros(3), identity, [1, 0, 0]) == (0.0, 180.0)
+    rot, trans = NeuralFeatures.pose_angular_error(identity, [1, 0, 0], r, [0, 1, 0])
+    @test rot ≈ rad2deg(angle)
+    @test trans == 90.0
+    @test NeuralFeatures.compute_auc([2.0, 0.0, Inf, 1.0], (4, 1.0, 2)) == [0.5625, 0.25, 0.375]
+    @test NeuralFeatures.compute_auc([0.0, -1.0, NaN], (1,)) == [1/3]
+    @test NeuralFeatures.compute_auc(Float64[], (2, 5)) == [0.0, 0.0]
+    @test_throws ArgumentError NeuralFeatures.compute_auc([0.0], (0,))
+end
+
 @testset "Geometric verification" begin
     @testset "Spatial coverage" begin
         cover = NeuralFeatures.spatial_coverage

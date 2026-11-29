@@ -829,3 +829,119 @@ end
         GC.gc(true); CUDA.reclaim()
     end
 end
+
+@noinline function _cuda_phase5_cache_check(model, a, b, device_a, device_b)
+    ea = @inferred NeuralFeatures.encode_image(model, device_a)
+    eb = NeuralFeatures.encode_image(model, device_b)
+    result = NeuralFeatures.match_encoded(model, ea, eb)
+    expected = NeuralFeatures.to_host(match_images(model, a, b))
+    if result isa NeuralFeatures.DenseWarp
+        @test result.warp isa CuArray && result.confidence isa CuMatrix
+    else
+        @test result.keypoints_a isa CuMatrix && result.keypoints_b isa CuMatrix && result.scores isa CuVector
+    end
+    _cuda_phase5_compare(NeuralFeatures.to_host(result), expected)
+    cache = NeuralFeatures.FeatureCache(model; max_entries=2)
+    @test NeuralFeatures.encode_image(cache, :a, device_a).image_size == size(a)
+    NeuralFeatures.encode_image(cache, :b, device_b)
+    many = NeuralFeatures.match_many(cache, :a, nothing, [:b, :b], [device_b, device_b])
+    @test length(many) == 2 && (cache.hits, cache.misses) == (3, 2)
+    _cuda_phase5_compare(NeuralFeatures.to_host(many[1]), expected)
+    _cuda_phase5_compare(NeuralFeatures.to_host(many[2]), expected)
+    return nothing
+end
+
+function _cuda_phase5_compare(actual::NeuralFeatures.CoordinateMatches, expected::NeuralFeatures.CoordinateMatches)
+    @test actual.keypoints_a ≈ expected.keypoints_a atol=3f-5 rtol=1f-6
+    @test actual.keypoints_b ≈ expected.keypoints_b atol=3f-5 rtol=1f-6
+    @test actual.scores ≈ expected.scores atol=3f-5 rtol=1f-6
+end
+
+function _cuda_phase5_compare(actual::NeuralFeatures.DenseWarp, expected::NeuralFeatures.DenseWarp)
+    @test actual.size_a == expected.size_a && actual.size_b == expected.size_b
+    @test actual.warp ≈ expected.warp atol=3f-5 rtol=1f-6
+    @test actual.confidence ≈ expected.confidence atol=3f-5 rtol=1f-6
+end
+
+@noinline function _cuda_phase5_models(spec, paths, ctx, a, b)
+    model = prepare(spec; checkpoint_path=paths, context=ctx)
+    # Exercise device input conversion from a layout other than WHCB.
+    da = NeuralFeatures.ImageTensor(CuArray(a), :HW)
+    db = NeuralFeatures.ImageTensor(CuArray(b), :HW)
+    _cuda_phase5_cache_check(model, a, b, da, db)
+    if spec isa NeuralFeatures.XFeatStar
+        multiscale = prepare(model; scales=(1.0, 0.75), flip_horizontal=true, max_matches=25)
+        ws = NeuralFeatures.workspace(multiscale; height=size(a, 1), width=size(a, 2))
+        result = @inferred NeuralFeatures.match_images!(ws, multiscale, da, db)
+        @test result.keypoints_a isa CuMatrix && result.scores isa CuVector
+        @test 0 < length(result.scores) <= 25 && issorted(Array(result.scores); rev=true)
+        _cuda_phase5_compare(NeuralFeatures.to_host(result), NeuralFeatures.to_host(match_images(multiscale, a, b)))
+        many = NeuralFeatures.match_many(model, da, [db])
+        @test only(many).scores isa CuVector
+    elseif spec isa NeuralFeatures.TinyRoMa
+        multiscale = prepare(model; scales=(0.85, 1.15), max_matches=20, dense_samples=26)
+        result = @inferred match_images(multiscale, da, db)
+        @test result.keypoints_a isa CuMatrix && length(result.scores) == 20
+    end
+    return nothing
+end
+
+@noinline function _cuda_phase5_feature_cascade(paths, ctx, a, b)
+    star = prepare(NeuralFeatures.XFeatStar(; top_k=256); checkpoint_path=paths.xfeat, context=ctx)
+    pipeline = prepare(NeuralFeatures.FeaturePipeline(NeuralFeatures.ALIKED(; max_keypoints=128), NeuralFeatures.LightGlue(:aliked));
+                       checkpoint_path=(extractor=paths.aliked, matcher=paths.glue), context=ctx)
+    cascade = prepare(star, pipeline; min_inliers=100_000)
+    result = @inferred match_images(cascade, a, b)
+    @test result.keypoints_a isa CuMatrix && result.scores isa CuVector
+    _cuda_phase5_compare(NeuralFeatures.to_host(result), NeuralFeatures.to_host(match_images(pipeline, a, b)))
+    return nothing
+end
+
+@noinline function _cuda_phase5_pose()
+    a = Float32[1 1 2 4 3 2 5 7; 2 4 1 3 5 4 2 6]
+    b = a .+ Float32[1, 0]
+    cm = NeuralFeatures.CoordinateMatches(CuArray(a), CuArray(b), CUDA.ones(Float32, size(a, 2)))
+    f = [0.0 0 0; 0 0 -1; 0 1 0]
+    k = Matrix{Float64}(NeuralFeatures.LinearAlgebra.I, 3, 3)
+    v = NeuralFeatures.GeometricVerification(:fundamental, f, fill(true, 8), 8, 1f0, 0f0)
+    p = NeuralFeatures.recover_pose(v, cm, k, k)
+    @test p.num_inliers == 8 && p.t[1] > 0
+    @test p.R ≈ k
+    return nothing
+end
+
+@testset "Phase 5 CUDA multi-scale, pose and backbone caching" begin
+    CUDA.allowscalar(false)
+    _cuda_phase5_pose()
+    dl = joinpath(@__DIR__, "..", "fixtures", "downloads")
+    paths = (xfeat=joinpath(dl, "xfeat.safetensors"), tiny=joinpath(dl, "tiny_roma_v1_outdoor.safetensors"),
+             loftr=joinpath(dl, "loftr_outdoor.safetensors"), aliked=joinpath(dl, "aliked_n16.safetensors"),
+             glue=joinpath(dl, "lightglue_aliked.safetensors"), roma=joinpath(dl, "roma_outdoor.safetensors"))
+    ctx = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend())
+    mixed = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(); precision=NeuralFeatures.MixedPrecision())
+    a = Float32[mod((29x + 17y)^2 + 7x*y, 251) / 250 for y in 1:64, x in 1:80]
+    b = circshift(a, (0, 8))
+    for (name, spec, path, run_ctx) in (
+        ("XFeatStar", NeuralFeatures.XFeatStar(; top_k=512, confidence_threshold=0.12), paths.xfeat, ctx),
+        ("LoFTR", NeuralFeatures.LoFTR(), paths.loftr, ctx),
+        ("TinyRoMa", NeuralFeatures.TinyRoMa(), paths.tiny, mixed),
+        ("RoMa FP32", NeuralFeatures.RoMa(; coarse_size=(56, 56), upsample_size=(64, 64)), paths.roma, ctx),
+        ("RoMa mixed", NeuralFeatures.RoMa(; coarse_size=(56, 56), upsample=false), paths.roma, mixed),
+    )
+        if isfile(path)
+            @testset "$name cached inference" begin
+                _cuda_phase5_models(spec, path, run_ctx, a, b)
+            end
+            GC.gc(true); CUDA.reclaim()
+        end
+    end
+    if isfile(paths.aliked) && isfile(paths.glue)
+        spec = NeuralFeatures.FeaturePipeline(NeuralFeatures.ALIKED(; max_keypoints=128), NeuralFeatures.LightGlue(:aliked))
+        _cuda_phase5_models(spec, (extractor=paths.aliked, matcher=paths.glue), ctx, a, b)
+        GC.gc(true); CUDA.reclaim()
+        if isfile(paths.xfeat)
+            _cuda_phase5_feature_cascade(paths, ctx, a, b)
+            GC.gc(true); CUDA.reclaim()
+        end
+    end
+end

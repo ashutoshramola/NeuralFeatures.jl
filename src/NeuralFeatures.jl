@@ -30,6 +30,13 @@ public AbstractModelSpec,
     MutualNearestNeighbors,
     FeaturePipeline,
     AdaptivePipeline,
+    MultiScaleMatcher,
+    EncodedImage,
+    encode_image,
+    match_encoded,
+    FeatureCache,
+    match_cached,
+    match_many,
     AbstractBackend,
     CPU,
     CUDABackend,
@@ -48,6 +55,12 @@ public AbstractModelSpec,
     CoordinateMatches,
     DenseWarp,
     GeometricVerification,
+    RelativePose,
+    estimate_essential,
+    recover_pose,
+    homography_corner_error,
+    pose_angular_error,
+    compute_auc,
     spatial_coverage,
     estimate_homography,
     estimate_fundamental,
@@ -87,6 +100,7 @@ include("cpu/dense_warp.jl")
 include("cpu/tiny_roma_ops.jl")
 include("cpu/roma_ops.jl")
 include("cpu/geometry.jl")
+include("cpu/pose.jl")
 include("models/xfeat/weights.jl")
 include("models/xfeat/network.jl")
 include("models/xfeat/sparse.jl")
@@ -111,5 +125,7 @@ include("models/roma/network.jl")
 include("models/roma/matcher.jl")
 include("models/pipeline.jl")
 include("models/adaptive.jl")
+include("models/multiscale.jl")
+include("models/cache.jl")
 
 end

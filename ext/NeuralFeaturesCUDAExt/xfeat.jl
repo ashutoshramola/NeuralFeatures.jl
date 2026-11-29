@@ -832,31 +832,29 @@ function match_images_xfeatstar_cuda(
     img_b_in::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     _select_cuda_device!(matcher.context)
+    a = _xfeat_extract_dense_cuda(matcher, img_a_in)
+    b = _xfeat_extract_dense_cuda(matcher, img_b_in)
+    return _xfeat_match_dense_cuda(matcher, a, b)
+end
+
+function _xfeat_extract_dense_cuda(matcher, input)
     weights = matcher.weights
     ctx = matcher.context
-    img_a = img_a_in isa CUDA.CuArray{Float32,4} ? img_a_in : CUDA.CuArray(img_a_in)
-    img_b = img_b_in isa CUDA.CuArray{Float32,4} ? img_b_in : CUDA.CuArray(img_b_in)
-
-    kpts_a, descs_a, scales_a = if matcher.spec.multiscale
+    img = input isa CUDA.CuArray{Float32,4} ? input : CUDA.CuArray(input)
+    if matcher.spec.multiscale
         k1 = trunc(Int, matcher.spec.top_k * 0.20)
         k2 = trunc(Int, matcher.spec.top_k * 0.80)
-        ka1, da1, sa1 = _xfeat_cuda_dense_single_scale(weights, ctx, img_a, k1, 0.6)
-        ka2, da2, sa2 = _xfeat_cuda_dense_single_scale(weights, ctx, img_a, k2, 1.3)
-        (hcat(ka1, ka2), hcat(da1, da2), vcat(sa1, sa2))
-    else
-        _xfeat_cuda_dense_single_scale(weights, ctx, img_a, matcher.spec.top_k, 1.0)
+        kpts1, descs1, scales1 = _xfeat_cuda_dense_single_scale(weights, ctx, img, k1, 0.6)
+        kpts2, descs2, scales2 = _xfeat_cuda_dense_single_scale(weights, ctx, img, k2, 1.3)
+        return hcat(kpts1, kpts2), hcat(descs1, descs2), vcat(scales1, scales2)
     end
+    return _xfeat_cuda_dense_single_scale(weights, ctx, img, matcher.spec.top_k, 1.0)
+end
 
-    kpts_b, descs_b, _ = if matcher.spec.multiscale
-        k1 = trunc(Int, matcher.spec.top_k * 0.20)
-        k2 = trunc(Int, matcher.spec.top_k * 0.80)
-        kb1, db1, _ = _xfeat_cuda_dense_single_scale(weights, ctx, img_b, k1, 0.6)
-        kb2, db2, _ = _xfeat_cuda_dense_single_scale(weights, ctx, img_b, k2, 1.3)
-        (hcat(kb1, kb2), hcat(db1, db2), nothing)
-    else
-        _xfeat_cuda_dense_single_scale(weights, ctx, img_b, matcher.spec.top_k, 1.0)
-    end
-
+function _xfeat_match_dense_cuda(matcher, a, b)
+    weights = matcher.weights
+    kpts_a, descs_a, scales_a = a
+    kpts_b, descs_b, _ = b
     idx_a, idx_b, _ = cuda_mnn_striped(descs_a, descs_b; min_score = -1.0f0)
     n_matches = length(idx_a)
     if n_matches == 0

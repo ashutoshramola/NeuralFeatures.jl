@@ -39,4 +39,5 @@ using NeuralFeatures
     include("roma_parity.jl")
     include("geometry.jl")
     include("adaptive_pipeline.jl")
+    include("phase5_features.jl")
 end

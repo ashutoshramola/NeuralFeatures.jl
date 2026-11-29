@@ -78,6 +78,10 @@ function _loftr_match_images_cpu(
 
     _loftr_backbone_cpu!(ws.fpn_a, weights.backbone, img_a_whcb, ws.im2col_scratch)
     _loftr_backbone_cpu!(ws.fpn_b, weights.backbone, img_b_whcb, ws.im2col_scratch)
+    return _loftr_match_features_cpu(ws, weights, threshold)
+end
+
+function _loftr_match_features_cpu(ws::LoFTRCPUWorkspace, weights::LoFTRCPUWeights, threshold::Float32)
     _loftr_coarse_transformer_cpu!(ws, weights)
     n_matches = _loftr_coarse_match_cpu!(ws, threshold)
 
@@ -91,8 +95,8 @@ function _loftr_match_images_cpu(
 
     _loftr_fine_match_cpu!(ws, weights, n_matches)
 
-    wac = wa ÷ 8
-    wbc = wb ÷ 8
+    wac = ws.width_a ÷ 8
+    wbc = ws.width_b ÷ 8
     kpts_a = Matrix{Float32}(undef, 2, n_matches)
     kpts_b = Matrix{Float32}(undef, 2, n_matches)
     scores = Vector{Float32}(undef, n_matches)

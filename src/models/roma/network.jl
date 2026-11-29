@@ -359,7 +359,7 @@ end
 function _roma_dinov2_proj_cpu!(
     proj16_out::Array{Float32,4},
     img_c::Array{Float32,4},
-    ws::RoMaCPUWorkspace,
+    ws,
     weights::RoMaCPUWeights,
 )
     dino = weights.dinov2
@@ -513,9 +513,6 @@ function _roma_forward_cpu!(
     img_a_whcb::Array{Float32,4},
     img_b_whcb::Array{Float32,4},
 )
-    hc, wc = ws.coarse_size
-    hu, wu = ws.upsample ? ws.upsample_size : ws.coarse_size
-
     _roma_preprocess_cpu!(ws.in_a_c, img_a_whcb, ws.rgb_a_tmp)
     _roma_preprocess_cpu!(ws.in_b_c, img_b_whcb, ws.rgb_b_tmp)
 
@@ -523,6 +520,18 @@ function _roma_forward_cpu!(
     _roma_vgg19_proj_cpu!(ws.pyr_b_c, ws.vgg_c, ws.in_b_c, weights, ws.im2col_scratch)
     _roma_dinov2_proj_cpu!(ws.f1_p16, ws.in_a_c, ws, weights)
     _roma_dinov2_proj_cpu!(ws.f2_p16, ws.in_b_c, ws, weights)
+    if ws.upsample
+        _roma_preprocess_cpu!(ws.in_a_u, img_a_whcb, ws.rgb_a_tmp)
+        _roma_preprocess_cpu!(ws.in_b_u, img_b_whcb, ws.rgb_b_tmp)
+        _roma_vgg19_proj_cpu!(ws.pyr_a_u, ws.vgg_u, ws.in_a_u, weights, ws.im2col_scratch)
+        _roma_vgg19_proj_cpu!(ws.pyr_b_u, ws.vgg_u, ws.in_b_u, weights, ws.im2col_scratch)
+    end
+    return _roma_decode_cpu!(ws, weights)
+end
+
+function _roma_decode_cpu!(ws::RoMaCPUWorkspace, weights::RoMaCPUWeights)
+    hc, wc = ws.coarse_size
+    hu, wu = ws.upsample ? ws.upsample_size : ws.coarse_size
 
     roma_gp_posterior!(
         ws.gp_post,
@@ -550,11 +559,6 @@ function _roma_forward_cpu!(
     _roma_step_refiner_cpu!(ws.ref_c1, nothing, ws.pyr_a_c.p1, ws.pyr_b_c.p1, weights.refiner1, 1, wc, hc, scale_c, ws.im2col_scratch)
 
     if ws.upsample
-        _roma_preprocess_cpu!(ws.in_a_u, img_a_whcb, ws.rgb_a_tmp)
-        _roma_preprocess_cpu!(ws.in_b_u, img_b_whcb, ws.rgb_b_tmp)
-        _roma_vgg19_proj_cpu!(ws.pyr_a_u, ws.vgg_u, ws.in_a_u, weights, ws.im2col_scratch)
-        _roma_vgg19_proj_cpu!(ws.pyr_b_u, ws.vgg_u, ws.in_b_u, weights, ws.im2col_scratch)
-
         resize_bilinear!(ws.ref_u8.flow, ws.ref_c1.flow; align_corners = false)
         resize_bilinear!(ws.ref_u8.cert, ws.ref_c1.cert; align_corners = false)
 

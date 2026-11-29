@@ -746,10 +746,14 @@ function _loftr_match_images_cuda(
     ped = weights.pedantic
     _loftr_backbone_cuda!(ws.fpn_a, weights.backbone, img_a, ped)
     _loftr_backbone_cuda!(ws.fpn_b, weights.backbone, img_b, ped)
+    return _loftr_match_features_cuda(ws, weights, threshold)
+end
+
+function _loftr_match_features_cuda(ws::LoFTRCUDAWorkspace, weights::LoFTRCUDAWeights, threshold::Float32)
     _loftr_coarse_transformer_cuda!(ws, weights)
 
-    wac, hac = wa ÷ 8, ha ÷ 8
-    wbc, hbc = wb ÷ 8, hb ÷ 8
+    wac, hac = ws.width_a ÷ 8, ws.height_a ÷ 8
+    wbc, hbc = ws.width_b ÷ 8, ws.height_b ÷ 8
     n_matches = cuda_loftr_dual_softmax_match!(
         ws.idx_a,
         ws.idx_b,

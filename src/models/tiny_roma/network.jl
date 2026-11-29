@@ -218,7 +218,11 @@ function _tiny_roma_forward_cpu!(
     sc = ws.im2col_scratch
     _tiny_roma_backbone_cpu!(ws.bb_a, weights, img_a, sc)
     _tiny_roma_backbone_cpu!(ws.bb_b, weights, img_b, sc)
+    return _tiny_roma_decode_cpu!(ws, weights, exact_softmax)
+end
 
+function _tiny_roma_decode_cpu!(ws::TinyRoMaCPUWorkspace, weights::TinyRoMaCPUWeights, exact_softmax::Bool)
+    sc = ws.im2col_scratch
     wpb, hpb = size(ws.bb_b.norm_x, 1), size(ws.bb_b.norm_x, 2)
     w8a, h8a = size(ws.bb_a.feats, 1), size(ws.bb_a.feats, 2)
     w4a, h4a = size(ws.bb_a.b2_1, 1), size(ws.bb_a.b2_1, 2)

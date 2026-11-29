@@ -79,6 +79,11 @@ function _roma_match_images_cpu(
         throw(ArgumentError("Workspace RoMa resolution config does not match model spec"))
 
     _roma_forward_cpu!(ws, weights, img_a_whcb, img_b_whcb)
+    return _roma_dense_result_cpu(ws)
+end
+
+function _roma_dense_result_cpu(ws::RoMaCPUWorkspace)
+    ha, wa, hb, wb = ws.height_a, ws.width_a, ws.height_b, ws.width_b
     final_ref = ws.upsample ? ws.ref_u1 : ws.ref_c1
     w_out, h_out = size(final_ref.flow, 1), size(final_ref.flow, 2)
     warp_out = Array{Float32,3}(undef, 2, w_out, h_out)

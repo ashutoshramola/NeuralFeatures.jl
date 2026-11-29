@@ -365,6 +365,54 @@ end
         end
     end
 
+    @testset "Phase 5 pose, multi-scale and encoding JET analysis" begin
+        a = Float64[1 9 3 12 5 10 2 7; 2 1 5 6 9 10 8 4]
+        b = a .+ [1.0, 0.0]
+        k = Matrix{Float64}(NeuralFeatures.LinearAlgebra.I, 3, 3)
+        f = [0.0 0 0; 0 0 -1; 0 1 0]
+        t = [1.0, 0.0, 0.0]
+        cm = NeuralFeatures.CoordinateMatches(Float32.(a), Float32.(b), ones(Float32, size(a, 2)))
+        ver = NeuralFeatures.GeometricVerification(:fundamental, f, fill(true, 8), 8, 1f0, 0f0)
+        err = [1.0, 4.0, Inf]
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.estimate_essential(a, b, k, k; lo_iters=3)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.estimate_essential(a, b, k, k; lo_iters=3)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.recover_pose(f, a, b, k, k; mask=ver.inliers)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.recover_pose(f, a, b, k, k; mask=ver.inliers)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.recover_pose(ver, cm, k, k)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.recover_pose(ver, cm, k, k)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.homography_corner_error(k, k, (32, 48))
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.homography_corner_error(k, k, (32, 48))
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.pose_angular_error(k, t, k, t)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.pose_angular_error(k, t, k, t)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.compute_auc(err, (5, 10, 20))
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.compute_auc(err, (5, 10, 20))
+
+        spec = NeuralFeatures.XFeatStar(; top_k=256)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.MultiScaleMatcher(spec; scales=(1.0, 0.75), flip_horizontal=true)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.MultiScaleMatcher(spec; scales=(1.0, 0.75), flip_horizontal=true)
+        ckpt = joinpath(@__DIR__, "..", "test", "fixtures", "downloads", "xfeat.safetensors")
+        if isfile(ckpt)
+            prepared = NeuralFeatures.prepare(spec; checkpoint_path=ckpt)
+            img = rand(Float32, 64, 80)
+            stack = NeuralFeatures.prepare(prepared; scales=(1f0, 0.75f0))
+            ws = NeuralFeatures.workspace(stack; height=64, width=80)
+            cache = NeuralFeatures.FeatureCache(prepared; max_entries=2)
+            enc = NeuralFeatures.encode_image(prepared, img)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(stack, img, img)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(stack, img, img)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws, stack, img, img)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws, stack, img, img)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.FeatureCache(prepared; max_entries=2)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.FeatureCache(prepared; max_entries=2)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.encode_image(prepared, img)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.encode_image(prepared, img)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.encode_image(cache, :query, img)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.encode_image(cache, :query, img)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_encoded(prepared, enc, enc)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_encoded(prepared, enc, enc)
+        end
+    end
+
     @testset "SafeTensors Reader JET Analysis" begin
         mktempdir() do dir
             try
