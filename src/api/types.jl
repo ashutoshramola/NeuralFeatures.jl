@@ -263,26 +263,54 @@ end
 
 """
     AdaptivePipeline{F<:AbstractImageMatcherSpec, S<:AbstractImageMatcherSpec} <: AbstractImageMatcherSpec
-    AdaptivePipeline(fast::AbstractImageMatcherSpec, fallback::AbstractImageMatcherSpec; min_inliers::Int = 30, min_coverage::Float32 = 0.15f0)
+    AdaptivePipeline(fast, fallback; min_inliers=30, min_coverage=0.15f0,
+                     geometry=:fundamental, ransac_threshold=3.0f0, max_ransac_iters=1000,
+                     coverage_grid=(8, 8), dense_samples=5000, dense_threshold=0.0f0)
 
 Two-stage cascade policy that runs `fast` first and escalates difficult pairs to `fallback`
-when verified inliers or spatial coverage fall below the configured thresholds.
+when verified inliers or spatial coverage fall below the configured thresholds. Choose
+`:fundamental` for general two-view geometry or `:homography` for planar alignment.
+`ransac_threshold` is in original-image pixels. Coverage uses the smaller occupied
+fraction across the two images on `coverage_grid` (columns, rows).
+
+Both stages can be image matcher specs, including a [`FeaturePipeline`](@ref).
+Dense warp results are sampled with `dense_samples` and `dense_threshold` before
+verification or return. The cascade returns the selected stage's coordinate matches.
 """
 struct AdaptivePipeline{F<:AbstractImageMatcherSpec, S<:AbstractImageMatcherSpec} <: AbstractImageMatcherSpec
     fast::F
     fallback::S
     min_inliers::Int
     min_coverage::Float32
+    geometry::Symbol
+    ransac_threshold::Float32
+    max_ransac_iters::Int
+    coverage_grid::Tuple{Int,Int}
+    dense_samples::Int
+    dense_threshold::Float32
     function AdaptivePipeline(
         fast::F,
         fallback::S;
         min_inliers::Int = 30,
         min_coverage::Real = 0.15f0,
+        geometry::Symbol = :fundamental,
+        ransac_threshold::Real = 3.0f0,
+        max_ransac_iters::Int = 1000,
+        coverage_grid::Tuple{Int,Int} = (8, 8),
+        dense_samples::Int = 5000,
+        dense_threshold::Real = 0.0f0,
     ) where {F<:AbstractImageMatcherSpec, S<:AbstractImageMatcherSpec}
         min_inliers >= 0 || throw(ArgumentError("min_inliers must be >= 0, got $min_inliers"))
-        cov = Float32(min_coverage)
-        0.0f0 <= cov <= 1.0f0 || throw(ArgumentError("min_coverage must be in [0, 1], got $cov"))
-        return new{F,S}(fast, fallback, min_inliers, cov)
+        0 <= min_coverage <= 1 || throw(ArgumentError("min_coverage must be in [0, 1]"))
+        _geometry_check_model(geometry)
+        threshold = Float32(ransac_threshold)
+        isfinite(threshold) && threshold > 0 || throw(ArgumentError("ransac_threshold must be positive and finite in Float32"))
+        max_ransac_iters > 0 || throw(ArgumentError("max_ransac_iters must be positive"))
+        min(coverage_grid...) > 0 || throw(ArgumentError("coverage_grid dimensions must be positive"))
+        dense_samples > 0 || throw(ArgumentError("dense_samples must be positive"))
+        0 <= dense_threshold <= 1 || throw(ArgumentError("dense_threshold must be in [0, 1]"))
+        return new{F,S}(fast, fallback, min_inliers, Float32(min_coverage), geometry, threshold,
+                        max_ransac_iters, coverage_grid, dense_samples, Float32(dense_threshold))
     end
 end
 

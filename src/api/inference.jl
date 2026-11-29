@@ -25,6 +25,8 @@ function to_host(m::CoordinateMatches)
     return CoordinateMatches(Array(m.keypoints_a), Array(m.keypoints_b), Array(m.scores))
 end
 
+to_host(m::CoordinateMatches{Matrix{Float32},Vector{Float32}}) = m
+
 function to_host(w::DenseWarp)
     return DenseWarp(Array(w.warp), Array(w.confidence), w.size_a, w.size_b)
 end
@@ -65,11 +67,22 @@ end
 
 """
     extract!(out::Features, ws::AbstractWorkspace, extractor::PreparedModel{<:AbstractExtractorSpec}, image) -> Features
+    extract!(ws::AbstractWorkspace, extractor::PreparedModel{<:AbstractExtractorSpec}, image) -> Features
 
-In-place sparse feature extraction using caller-owned `out` and single-owner scratch workspace `ws`.
+Extract features using single-owner scratch workspace `ws`. The four-argument form
+copies the result to caller-owned arrays in `out`, which must have the matching
+descriptor family, image size, and array shapes.
 """
 function extract!(out::Features, ws::AbstractWorkspace, extractor::PreparedModel{<:AbstractExtractorSpec}, image)
-    error("`extract!` for $(typeof(extractor.spec)) is scheduled for Phase 1+.")
+    result = extract!(ws, extractor, image)
+    out.family === result.family || throw(ArgumentError("feature output has the wrong descriptor family"))
+    out.image_size == result.image_size && size(out.keypoints) == size(result.keypoints) &&
+        size(out.scores) == size(result.scores) && size(out.descriptors) == size(result.descriptors) ||
+        throw(DimensionMismatch("feature output must match the extracted image and feature shapes"))
+    copyto!(out.keypoints, result.keypoints)
+    copyto!(out.scores, result.scores)
+    copyto!(out.descriptors, result.descriptors)
+    return out
 end
 
 """
@@ -102,12 +115,34 @@ end
 
 """
     match_images!(out, ws::AbstractWorkspace, matcher, image_a, image_b)
+    match_images!(ws::AbstractWorkspace, matcher, image_a, image_b)
 
-In-place image-pair matching using caller-owned output `out` and scratch workspace `ws`.
+Match an image pair using reusable scratch workspace `ws`. For matchers providing
+the five-argument form, `out` is a caller-owned result buffer.
 """
 function match_images!(out, ws::AbstractWorkspace, matcher, image_a, image_b)
     error("`match_images!` for $(typeof(matcher)) is scheduled for Phase 1+.")
 end
+
+const _InferenceImage = Union{AbstractMatrix{<:Real},ImageTensor}
+
+_image_hw(img::AbstractMatrix{<:Real}) = size(img)
+
+function _image_hw(img::ImageTensor)
+    layout, data = img.layout, img.data
+    if layout === :HW || layout === :HWC
+        return size(data, 1), size(data, 2)
+    elseif layout === :CHW
+        return size(data, 2), size(data, 3)
+    elseif layout === :NCHW
+        return size(data, 3), size(data, 4)
+    end
+    return size(data, 2), size(data, 1) # :WHC and :WHCB
+end
+
+_image_batch(::AbstractMatrix{<:Real}) = 1
+_image_batch(img::ImageTensor) = img.layout === :NCHW ? size(img.data, 1) :
+    img.layout === :WHCB ? size(img.data, 4) : 1
 
 """
     sample_matches(warp::DenseWarp; num_samples::Int = 5000, threshold::Real = 0.0f0) -> CoordinateMatches

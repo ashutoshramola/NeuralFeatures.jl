@@ -330,6 +330,41 @@ end
         end
     end
 
+    @testset "Geometry and AdaptivePipeline JET Analysis" begin
+        a = Float32[1 9 3 12 5 10 2 7; 2 1 5 6 9 10 8 4]
+        b = a .+ Float32[2, 3]
+        cm = NeuralFeatures.CoordinateMatches(a, b, ones(Float32, size(a, 2)))
+        ver = NeuralFeatures.verify_matches(cm; model=:homography)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.spatial_coverage(a, (16, 20))
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.spatial_coverage(a, (16, 20))
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.spatial_coverage(a, ver.inliers, (16, 20))
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.spatial_coverage(a, ver.inliers, (16, 20))
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.estimate_homography(a, b)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.estimate_homography(a, b)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.estimate_fundamental(a, b)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.estimate_fundamental(a, b)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.verify_matches(cm; model=:homography, image_size_a=(16, 20))
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.verify_matches(cm; model=:homography, image_size_a=(16, 20))
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.filter_inliers(cm, ver)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.filter_inliers(cm, ver)
+
+        fast, fallback = NeuralFeatures.XFeatStar(), NeuralFeatures.TinyRoMa()
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.AdaptivePipeline(fast, fallback; geometry=:homography)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.AdaptivePipeline(fast, fallback; geometry=:homography)
+        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
+        paths = (fast=joinpath(dl_dir, "xfeat.safetensors"), fallback=joinpath(dl_dir, "tiny_roma_v1_outdoor.safetensors"))
+        if all(isfile, paths)
+            spec = NeuralFeatures.AdaptivePipeline(fast, fallback; geometry=:homography)
+            cascade = NeuralFeatures.prepare(spec; checkpoint_path=paths)
+            img = rand(Float32, 64, 80)
+            ws = NeuralFeatures.workspace(cascade; height=64, width=80)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(cascade, img, img)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(cascade, img, img)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws, cascade, img, img)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws, cascade, img, img)
+        end
+    end
+
     @testset "SafeTensors Reader JET Analysis" begin
         mktempdir() do dir
             try

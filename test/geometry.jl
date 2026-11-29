@@ -116,9 +116,137 @@
             @test length(dx2) >= 150
             @test abs(sort(dx2)[cld(length(dx2), 2)] - 16.0f0) < 1.5f0
             @test abs(sort(dy2)[cld(length(dy2), 2)] - (-8.0f0)) < 1.5f0
+            verified = NeuralFeatures.verify_matches(star2; model=:homography, image_size_a=(h2, w2))
+            @test verified.num_inliers >= 100
+            @test verified.coverage > 0.1f0
+            filtered = NeuralFeatures.filter_inliers(star2, verified)
+            @test length(filtered.scores) == verified.num_inliers
 
             sf = nothing
             GC.gc()
         end
+    end
+end
+
+function _test_homography_project(h, p)
+    projected = h * vcat(p, ones(1, size(p, 2)))
+    return projected[1:2, :] ./ projected[3:3, :]
+end
+
+function _test_stereo_case(rng, n)
+    angle = 0.09
+    t = [0.4, 0.06, 0.1]
+    r = [cos(angle) 0 sin(angle); 0 1 0; -sin(angle) 0 cos(angle)]
+    k = [520.0 0 320; 0 515.0 240; 0 0 1]
+    world = vcat(3 .* rand(rng, 2, n) .- 1.5, 3 .+ 6 .* rand(rng, 1, n))
+    a = k * world
+    b = k * (r * world .+ t)
+    tx = [0 -t[3] t[2]; t[3] 0 -t[1]; -t[2] t[1] 0]
+    f = transpose(inv(k)) * tx * r * inv(k)
+    f ./= NeuralFeatures.LinearAlgebra.norm(f)
+    return a[1:2, :] ./ a[3:3, :], b[1:2, :] ./ b[3:3, :], f
+end
+
+function _test_sampson(f, a, b)
+    fa = f * [a[1], a[2], 1]
+    fb = transpose(f) * [b[1], b[2], 1]
+    return (fa[1] * b[1] + fa[2] * b[2] + fa[3])^2 / (sum(abs2, fa[1:2]) + sum(abs2, fb[1:2]))
+end
+
+@testset "Geometric verification" begin
+    @testset "Spatial coverage" begin
+        cover = NeuralFeatures.spatial_coverage
+        @test cover(zeros(Float32, 2, 0), (16, 20)) === 0f0
+        @test cover(Float32[1 2 2; 2 1 2], (16, 20); grid=(2, 4)) === 0.125f0
+        a = [0.5 10.5 0.5 20.5 NaN 2 20.51 1; 0.5 0.5 8.5 16.5 3 Inf 1 0.49]
+        @test cover(a, (16, 20); grid=(2, 2)) === 1f0
+        @test cover(a, BitVector([true,true,false,false,true,true,true,true]), (16, 20); grid=(2, 2)) === 0.5f0
+        @test cover(view(a, :, 5:8), (16, 20); grid=(2, 2)) === 0f0
+        @test_throws DimensionMismatch cover(zeros(3, 2), (16, 20))
+        @test_throws DimensionMismatch cover(a, [true], (16, 20))
+        @test_throws ArgumentError cover(a, (0, 20))
+        @test_throws ArgumentError cover(a, (16, 20); grid=(2, -1))
+    end
+
+    @testset "Homography" begin
+        rng = Random.Xoshiro(1504)
+        h = [1.03 -0.04 13.0; 0.05 0.98 -9.0; 0.0003 -0.0002 1.0]
+        a = vcat(40 .+ 550 .* rand(rng, 1, 100), 20 .+ 430 .* rand(rng, 1, 100))
+        b = _test_homography_project(h, a)
+        exact = NeuralFeatures.estimate_homography(a, b; threshold=1e-6)
+        @test exact.model === :homography && exact.num_inliers == 100
+        @test exact.inliers isa Vector{Bool} && exact.inlier_ratio == 1f0 && exact.coverage == 0f0
+        @test exact.matrix ≈ h atol=1e-9
+        @test NeuralFeatures.estimate_homography(a[:, 1:4], b[:, 1:4]; refine=false).matrix ≈ h atol=1e-8
+        special = [1.0 0 0; 0 1 2; 0.01 0.001 0]
+        unit = NeuralFeatures.estimate_homography(a, _test_homography_project(special, a); threshold=1e-6)
+        @test unit.num_inliers == 100
+        @test NeuralFeatures.LinearAlgebra.norm(unit.matrix) ≈ 1.0
+
+        noisy = b .+ 0.25 .* randn(rng, size(b))
+        noisy[:, 1:40] .= 30 .+ 450 .* rand(rng, 2, 40)
+        noisy[1, 3] = NaN
+        robust = NeuralFeatures.estimate_homography(a, noisy; threshold=1.3, seed=UInt64(10))
+        @test count(robust.inliers[41:end]) >= 59
+        @test count(robust.inliers[1:40]) <= 1
+        @test maximum(abs, _test_homography_project(robust.matrix, a) - b) < 0.5
+        repeat = NeuralFeatures.estimate_homography(a, noisy; threshold=1.3, seed=UInt64(10))
+        @test robust.matrix == repeat.matrix && robust.inliers == repeat.inliers
+
+        line = [1.0 2 3 4 5 6; 2 4 6 8 10 12]
+        for x in (a[:, 1:3], line, [1.0 2 3 3; 1 1 1 4], fill(NaN, 2, 8))
+            failed = NeuralFeatures.estimate_homography(x, x; max_iters=20)
+            @test failed.num_inliers == 0 && iszero(failed.matrix)
+            @test failed.inliers == falses(size(x, 2))
+        end
+    end
+
+    @testset "Fundamental matrix and filtering" begin
+        rng = Random.Xoshiro(517)
+        a, b, true_f = _test_stereo_case(rng, 120)
+        fit = NeuralFeatures.estimate_fundamental(a, b; threshold=1e-5)
+        @test fit.model === :fundamental && fit.num_inliers == 120
+        @test min(NeuralFeatures.LinearAlgebra.norm(fit.matrix - true_f),
+                  NeuralFeatures.LinearAlgebra.norm(fit.matrix + true_f)) < 1e-10
+        noisy_a = a .+ 0.12 .* randn(rng, size(a))
+        noisy_b = b .+ 0.12 .* randn(rng, size(b))
+        noisy_b[:, 1:42] .= 120 .+ 270 .* rand(rng, 2, 42)
+        robust = NeuralFeatures.estimate_fundamental(noisy_a, noisy_b; threshold=0.85, seed=UInt64(991))
+        @test NeuralFeatures.LinearAlgebra.rank(robust.matrix) == 2
+        @test NeuralFeatures.LinearAlgebra.norm(robust.matrix) ≈ 1.0
+        @test count(robust.inliers[43:end]) >= 76
+        @test count(robust.inliers[1:42]) <= 3
+        @test maximum(i -> _test_sampson(robust.matrix, a[:, i], b[:, i]), 43:120) < 0.35
+        repeat = NeuralFeatures.estimate_fundamental(noisy_a, noisy_b; threshold=0.85, seed=UInt64(991))
+        @test robust.matrix == repeat.matrix && robust.inliers == repeat.inliers
+        fail = NeuralFeatures.estimate_fundamental(a[:, 1:7], b[:, 1:7])
+        @test fail.num_inliers == 0 && iszero(fail.matrix) && fail.inliers == falses(7)
+        @test iszero(NeuralFeatures.estimate_fundamental(ones(2, 8), ones(2, 8); max_iters=3).matrix)
+        @test_throws DimensionMismatch NeuralFeatures.estimate_fundamental(a, b[:, 1:20])
+        @test_throws DimensionMismatch NeuralFeatures.estimate_homography(zeros(3, 5), zeros(3, 5))
+        @test_throws ArgumentError NeuralFeatures.estimate_homography(a, b; threshold=Inf)
+        @test_throws ArgumentError NeuralFeatures.estimate_homography(a, b; max_iters=0)
+        @test_throws ArgumentError NeuralFeatures.estimate_fundamental(a, b; confidence=1)
+
+        for (model, pa, pb) in ((:fundamental, noisy_a, noisy_b), (:homography, a, a .+ [12.0; 0.0]))
+            cm = NeuralFeatures.CoordinateMatches(Float32.(pa), Float32.(pb), Float32.(1:120) ./ 120f0)
+            no_sizes = NeuralFeatures.verify_matches(cm; model)
+            result = NeuralFeatures.verify_matches(cm; model, image_size_a=(480, 640), image_size_b=(240, 480))
+            @test result.matrix == no_sizes.matrix && result.inliers == no_sizes.inliers
+            @test result.coverage == min(
+                NeuralFeatures.spatial_coverage(cm.keypoints_a, result.inliers, (480, 640)),
+                NeuralFeatures.spatial_coverage(cm.keypoints_b, result.inliers, (240, 480)),
+            )
+            @test no_sizes.coverage == 0f0 && result.coverage > 0f0
+            filtered = @inferred NeuralFeatures.filter_inliers(cm, result)
+            @test filtered.keypoints_a == cm.keypoints_a[:, result.inliers]
+            @test filtered.keypoints_b == cm.keypoints_b[:, result.inliers]
+            @test filtered.scores == cm.scores[result.inliers]
+            @test_throws ArgumentError NeuralFeatures.verify_matches(cm; model=:affine)
+            @test_throws DimensionMismatch NeuralFeatures.filter_inliers(cm, fail)
+        end
+        empty = NeuralFeatures.CoordinateMatches(zeros(Float32, 2, 0), zeros(Float32, 2, 0), Float32[])
+        verified = NeuralFeatures.verify_matches(empty)
+        @test verified.inlier_ratio == 0f0 && isempty(NeuralFeatures.filter_inliers(empty, verified).scores)
     end
 end

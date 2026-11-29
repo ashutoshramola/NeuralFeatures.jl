@@ -30,6 +30,28 @@ function _prepare_xfeatstar(
     return Base.invokelatest(ext.prepare_xfeatstar_cuda, spec, context, cpu_weights)
 end
 
+struct XFeatStarWorkspace <: AbstractWorkspace
+    height::Int
+    width::Int
+end
+
+function workspace(::PreparedModel{XFeatStar}; height::Int, width::Int, batch::Int=1)
+    min(height, width) >= 32 && batch == 1 ||
+        throw(ArgumentError("XFeatStar workspace requires height and width ≥ 32 and batch == 1"))
+    return XFeatStarWorkspace(height, width)
+end
+
+function match_images!(ws::XFeatStarWorkspace, matcher::PreparedModel{XFeatStar},
+                       image_a::_InferenceImage, image_b::_InferenceImage)
+    expected = (ws.height, ws.width)
+    _image_hw(image_a) == _image_hw(image_b) == expected || throw(DimensionMismatch(
+        "XFeatStar workspace requires both images to have shape $expected",
+    ))
+    _image_batch(image_a) == _image_batch(image_b) == 1 ||
+        throw(ArgumentError("XFeatStar workspace requires single-image batches"))
+    return match_images(matcher, image_a, image_b)
+end
+
 function _xfeat_dense_single_scale(
     weights::XFeatCPUWeights,
     img_whcb::Array{Float32,4},

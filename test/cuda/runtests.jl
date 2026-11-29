@@ -760,3 +760,72 @@ end
         GC.gc(true); CUDA.reclaim()
     end
 end
+
+@noinline function _cuda_test_geometry()
+    a = Float32[3 14 9 1 7 2 15 5; 2 6 12 14 9 5 2 15]
+    b = a .+ Float32[1, 2]
+    b[:, end] .= (12, 3)
+    scores = Float32.(1:8) ./ 8
+    host = NeuralFeatures.CoordinateMatches(a, b, scores)
+    gpu = NeuralFeatures.CoordinateMatches(CuArray(a), CuArray(b), CuArray(scores))
+    opts = (model=:homography, image_size_a=(16, 16), threshold=0.1, grid=(4, 4))
+    expected = NeuralFeatures.verify_matches(host; opts...)
+    res = NeuralFeatures.verify_matches(gpu; opts...)
+    @test res.inliers == expected.inliers == [true,true,true,true,true,true,true,false]
+    @test res.matrix == expected.matrix && res.coverage == expected.coverage
+    @test NeuralFeatures.spatial_coverage(gpu.keypoints_a, CuArray(res.inliers), (16, 16)) ==
+        NeuralFeatures.spatial_coverage(a, res.inliers, (16, 16))
+    filtered = NeuralFeatures.filter_inliers(gpu, res)
+    @test filtered.keypoints_a isa CuMatrix{Float32}
+    @test filtered.keypoints_b isa CuMatrix{Float32}
+    @test filtered.scores isa CuVector{Float32}
+    on_host = NeuralFeatures.to_host(filtered)
+    @test on_host.keypoints_a == a[:, 1:7] && on_host.keypoints_b == b[:, 1:7] && on_host.scores == scores[1:7]
+
+    empty = NeuralFeatures.GeometricVerification(:homography, zeros(3, 3), fill(false, 8), 0, 0f0, 0f0)
+    none = NeuralFeatures.filter_inliers(gpu, empty)
+    @test size(none.keypoints_a) == size(none.keypoints_b) == (2, 0)
+    @test none.scores isa CuVector{Float32} && isempty(none.scores)
+    return nothing
+end
+
+@noinline function _cuda_test_adaptive(xfeat_path, tiny_path, golden)
+    st = NeuralFeatures.SafeTensors
+    sf = st.load_safetensors(golden)
+    input = st.read_tensor(sf, "case1_img_a")::Array{Float32,4}
+    img = NeuralFeatures.ImageTensor(CuArray(input), :WHCB)
+    w, h = size(input, 1), size(input, 2)
+    ctx = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend())
+    star = prepare(NeuralFeatures.XFeatStar(); context=ctx, checkpoint_path=xfeat_path)
+    tiny = prepare(NeuralFeatures.TinyRoMa(); context=ctx, checkpoint_path=tiny_path)
+    expected = NeuralFeatures.to_host(match_images(star, img, img))
+    v = NeuralFeatures.verify_matches(expected; model=:homography, image_size_a=(h, w))
+    @test v.num_inliers >= 8 && v.coverage >= 0.05f0
+    cascade = prepare(star, tiny; geometry=:homography, min_inliers=8, min_coverage=0.05f0, dense_samples=30)
+    actual_gpu = @inferred match_images(cascade, img, img)
+    @test actual_gpu.keypoints_a isa CuMatrix{Float32} && actual_gpu.scores isa CuVector{Float32}
+    actual = NeuralFeatures.to_host(actual_gpu)
+    @test actual.keypoints_a ≈ expected.keypoints_a && actual.keypoints_b ≈ expected.keypoints_b && actual.scores ≈ expected.scores
+
+    forced = prepare(star, tiny; geometry=:homography, min_inliers=100_000, dense_samples=30)
+    ws = NeuralFeatures.workspace(forced; height=h, width=w)
+    sampled_gpu = @inferred NeuralFeatures.match_images!(ws, forced, img, img)
+    @test sampled_gpu.keypoints_b isa CuMatrix{Float32} && sampled_gpu.scores isa CuVector{Float32}
+    sampled = NeuralFeatures.to_host(sampled_gpu)
+    fallback = NeuralFeatures.to_host(NeuralFeatures.sample_matches(match_images(tiny, img, img); num_samples=30))
+    @test length(sampled.scores) == 30
+    @test sampled.keypoints_a ≈ fallback.keypoints_a && sampled.keypoints_b ≈ fallback.keypoints_b && sampled.scores ≈ fallback.scores
+    return nothing
+end
+
+@testset "CUDA geometry and AdaptivePipeline" begin
+    CUDA.allowscalar(false)
+    _cuda_test_geometry()
+    GC.gc(true); CUDA.reclaim()
+    dl = joinpath(@__DIR__, "..", "fixtures", "downloads")
+    xfeat, tiny, golden = joinpath.(Ref(dl), ("xfeat.safetensors", "tiny_roma_v1_outdoor.safetensors", "xfeat_golden.safetensors"))
+    if all(isfile, (xfeat, tiny, golden))
+        _cuda_test_adaptive(xfeat, tiny, golden)
+        GC.gc(true); CUDA.reclaim()
+    end
+end

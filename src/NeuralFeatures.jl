@@ -47,6 +47,12 @@ public AbstractModelSpec,
     SparseMatches,
     CoordinateMatches,
     DenseWarp,
+    GeometricVerification,
+    spatial_coverage,
+    estimate_homography,
+    estimate_fundamental,
+    verify_matches,
+    filter_inliers,
     sample_matches,
     to_host,
     PreparedModel,
@@ -80,6 +86,7 @@ include("cpu/loftr_ops.jl")
 include("cpu/dense_warp.jl")
 include("cpu/tiny_roma_ops.jl")
 include("cpu/roma_ops.jl")
+include("cpu/geometry.jl")
 include("models/xfeat/weights.jl")
 include("models/xfeat/network.jl")
 include("models/xfeat/sparse.jl")
@@ -103,5 +110,6 @@ include("models/roma/weights.jl")
 include("models/roma/network.jl")
 include("models/roma/matcher.jl")
 include("models/pipeline.jl")
+include("models/adaptive.jl")
 
 end
