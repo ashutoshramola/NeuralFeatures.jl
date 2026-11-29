@@ -267,6 +267,69 @@ end
         end
     end
 
+    @testset "Full RoMa CPU Operators & Matcher JET Analysis" begin
+        x = rand(Float32, 8, 8, 4, 1)
+        up = Array{Float32,4}(undef, 12, 12, 4, 1)
+        dw_w = randn(Float32, 5, 5, 1, 4) .* 0.1f0
+        dw_b = zeros(Float32, 4)
+        dw_out = similar(x)
+        f1 = randn(Float32, 4, 4, 8, 1)
+        f2 = randn(Float32, 4, 4, 8, 1)
+        gp_out = Array{Float32,4}(undef, 4, 4, 6, 1)
+        pos_w = randn(Float32, 6, 2) .* 0.1f0
+        pos_b = zeros(Float32, 6)
+        kyy = Matrix{Float32}(undef, 16, 16)
+        kxy = Matrix{Float32}(undef, 16, 16)
+        rhs = Matrix{Float32}(undef, 16, 6)
+        n1 = Vector{Float32}(undef, 16)
+        n2 = Vector{Float32}(undef, 16)
+        logits = randn(Float32, 4097, 16)
+        flow = zeros(Float32, 4, 4, 2, 1)
+        cert = zeros(Float32, 4, 4, 1, 1)
+        corr = Array{Float32,4}(undef, 4, 4, 25, 1)
+        pack = Array{Float32,4}(undef, 4, 4, 45, 1)
+        disp_w = randn(Float32, 4, 2)
+        disp_b = zeros(Float32, 4)
+        delta = randn(Float32, 4, 4, 3, 1)
+        warp = Array{Float32,3}(undef, 2, 4, 4)
+        conf = Matrix{Float32}(undef, 4, 4)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.resize_bicubic!(up, x)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.resize_bicubic!(up, x)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.depthwise_conv2d!(dw_out, x, dw_w, dw_b; padding = (2, 2), relu = true)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.depthwise_conv2d!(dw_out, x, dw_w, dw_b; padding = (2, 2), relu = true)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.roma_gp_posterior!(gp_out, f1, f2, pos_w, pos_b, kyy, kxy, rhs, n1, n2)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.roma_gp_posterior!(gp_out, f1, f2, pos_w, pos_b, kyy, kxy, rhs, n1, n2)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.roma_cls_to_flow_refine!(flow, cert, logits; res = 64)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.roma_cls_to_flow_refine!(flow, cert, logits; res = 64)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.roma_local_correlation!(corr, f1, f2, flow, 2)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.roma_local_correlation!(corr, f1, f2, flow, 2)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.roma_conv_refiner_pack!(pack, f1, f2, flow, disp_w, disp_b, 1.0f0; local_corr_radius = 2)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.roma_conv_refiner_pack!(pack, f1, f2, flow, disp_w, disp_b, 1.0f0; local_corr_radius = 2)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.roma_update_flow_cert!(flow, cert, delta, 16, 64, 64)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.roma_update_flow_cert!(flow, cert, delta, 16, 64, 64)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.roma_finalize_dense_warp!(warp, conf, flow, cert, cert, 64, 64; attenuate_cert = true)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.roma_finalize_dense_warp!(warp, conf, flow, cert, cert, 64, 64; attenuate_cert = true)
+
+        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
+        roma_ckpt = joinpath(dl_dir, "roma_outdoor.safetensors")
+        if isfile(roma_ckpt)
+            roma = NeuralFeatures.prepare(
+                NeuralFeatures.RoMa(; variant = :outdoor, coarse_size = (56, 56), upsample_size = (64, 64), upsample = false);
+                checkpoint_path = roma_ckpt,
+            )
+            img = rand(Float32, 56, 56, 3)
+            it = NeuralFeatures.ImageTensor(img, :HWC)
+            ws_roma = NeuralFeatures.workspace(roma; height = 56, width = 56, batch = 1)
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_roma, roma, it, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_roma, roma, it, it)
+            roma = nothing
+            ws_roma = nothing
+            GC.gc()
+        end
+    end
+
     @testset "SafeTensors Reader JET Analysis" begin
         mktempdir() do dir
             try

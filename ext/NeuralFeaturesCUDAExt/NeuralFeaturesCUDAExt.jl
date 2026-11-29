@@ -14,11 +14,13 @@ include("deform_conv.jl")
 include("loftr_ops.jl")
 include("dense_warp.jl")
 include("tiny_roma_ops.jl")
+include("roma_ops.jl")
 include("xfeat.jl")
 include("superpoint.jl")
 include("lightglue.jl")
 include("aliked.jl")
 include("loftr.jl")
 include("tiny_roma.jl")
+include("roma.jl")
 
 end

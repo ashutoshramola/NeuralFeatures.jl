@@ -196,23 +196,28 @@ struct TinyRoMa <: AbstractImageMatcherSpec
 end
 
 """
-    RoMa(; variant::Symbol = :outdoor, coarse_size::Tuple{Int,Int} = (560, 560), upsample_size::Tuple{Int,Int} = (864, 864))
+    RoMa(; variant::Symbol = :outdoor, coarse_size::Tuple{Int,Int} = (560, 560), upsample_size::Tuple{Int,Int} = (864, 864), upsample::Bool = true)
 
 Specification for Full RoMa dense matching (DINOv2 ViT-L/14 + VGG19-BN + GP matcher + ConvRefiners).
+`coarse_size` and `upsample_size` are `(height, width)` tuples (`coarse_size` divisible by 14).
 """
 struct RoMa <: AbstractImageMatcherSpec
     variant::Symbol
     coarse_size::Tuple{Int,Int}
     upsample_size::Tuple{Int,Int}
+    upsample::Bool
     function RoMa(;
         variant::Symbol = :outdoor,
         coarse_size::Tuple{Int,Int} = (560, 560),
         upsample_size::Tuple{Int,Int} = (864, 864),
+        upsample::Bool = true,
     )
         variant in (:outdoor, :indoor) || throw(ArgumentError("Unsupported RoMa variant: $variant"))
-        (coarse_size[1] > 0 && coarse_size[2] > 0) || throw(ArgumentError("coarse_size must be positive"))
-        (upsample_size[1] > 0 && upsample_size[2] > 0) || throw(ArgumentError("upsample_size must be positive"))
-        return new(variant, coarse_size, upsample_size)
+        (coarse_size[1] >= 14 && coarse_size[2] >= 14 && coarse_size[1] % 14 == 0 && coarse_size[2] % 14 == 0) ||
+            throw(ArgumentError("RoMa coarse_size must be positive and divisible by 14, got $coarse_size"))
+        (upsample_size[1] >= 8 && upsample_size[2] >= 8) ||
+            throw(ArgumentError("RoMa upsample_size must be at least (8, 8), got $upsample_size"))
+        return new(variant, coarse_size, upsample_size, upsample)
     end
 end
 

@@ -634,3 +634,129 @@ include(joinpath(@__DIR__, "..", "tiny_roma_ops.jl"))
         GC.gc()
     end
 end
+
+include(joinpath(@__DIR__, "..", "roma_ops.jl"))
+
+@noinline function _cuda_test_roma_case1(sf, roma_ckpt, ctx_fp32)
+    st = NeuralFeatures.SafeTensors
+    roma_c = prepare(
+        NeuralFeatures.RoMa(; variant = :outdoor, coarse_size = (112, 140), upsample_size = (160, 200), upsample = false);
+        context = ctx_fp32,
+        checkpoint_path = roma_ckpt,
+    )
+    img1_a = st.read_tensor(sf, "roma_case1_img_a")::Array{Float32,4}
+    img1_b = st.read_tensor(sf, "roma_case1_img_b")::Array{Float32,4}
+    it1_a_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img1_a), :WHCB)
+    it1_b_dev = NeuralFeatures.ImageTensor(CUDA.CuArray(img1_b), :WHCB)
+
+    dw1_dev = match_images(roma_c, NeuralFeatures.ImageTensor(img1_a, :WHCB), NeuralFeatures.ImageTensor(img1_b, :WHCB))
+    @test dw1_dev.warp isa CUDA.CuArray{Float32,3}
+    @test dw1_dev.confidence isa CUDA.CuMatrix{Float32}
+    dw1 = NeuralFeatures.to_host(dw1_dev)
+    pt_warp1 = st.read_tensor(sf, "roma_case1_warp_px")::Array{Float32,3}
+    pt_conf1 = st.read_tensor(sf, "roma_case1_conf")::Matrix{Float32}
+    @test maximum(abs.(dw1.warp .- pt_warp1)) < 5.0f-2
+    @test maximum(abs.(dw1.confidence .- pt_conf1)) < 1.0f-3
+
+    ws1 = NeuralFeatures.workspace(roma_c; height = 112, width = 140, batch = 1)
+    dw1_zero_dev = NeuralFeatures.match_images!(ws1, roma_c, it1_a_dev, it1_b_dev)
+    dw1_zero = NeuralFeatures.to_host(dw1_zero_dev)
+    @test isapprox(dw1_zero.warp, dw1.warp; atol = 1f-5, rtol = 1f-5)
+    @test isapprox(dw1_zero.confidence, dw1.confidence; atol = 1f-5, rtol = 1f-5)
+
+    cm1_dev = NeuralFeatures.sample_matches(dw1_zero_dev; num_samples = 500, threshold = 0.05f0)
+    @test cm1_dev.keypoints_a isa CUDA.CuMatrix{Float32}
+    cm1_h = NeuralFeatures.to_host(cm1_dev)
+    cm1_cpu = NeuralFeatures.sample_matches(dw1_zero; num_samples = 500, threshold = 0.05f0)
+    @test cm1_h.keypoints_a == cm1_cpu.keypoints_a
+    @test cm1_h.keypoints_b == cm1_cpu.keypoints_b
+    @test cm1_h.scores == cm1_cpu.scores
+    return nothing
+end
+
+@noinline function _cuda_test_roma_case2(sf, roma_ckpt, ctx_fp32)
+    st = NeuralFeatures.SafeTensors
+    roma_u = prepare(
+        NeuralFeatures.RoMa(; variant = :outdoor, coarse_size = (112, 140), upsample_size = (160, 200), upsample = true);
+        context = ctx_fp32,
+        checkpoint_path = roma_ckpt,
+    )
+    img2_a = st.read_tensor(sf, "roma_case2_img_a")::Array{Float32,4}
+    img2_b = st.read_tensor(sf, "roma_case2_img_b")::Array{Float32,4}
+    dw2 = NeuralFeatures.to_host(match_images(roma_u, NeuralFeatures.ImageTensor(img2_a, :WHCB), NeuralFeatures.ImageTensor(img2_b, :WHCB)))
+    pt_warp2 = st.read_tensor(sf, "roma_case2_warp_px")::Array{Float32,3}
+    pt_conf2 = st.read_tensor(sf, "roma_case2_conf")::Matrix{Float32}
+    @test maximum(abs.(dw2.warp .- pt_warp2)) < 5.0f-2
+    @test maximum(abs.(dw2.confidence .- pt_conf2)) < 1.0f-3
+    return nothing
+end
+
+@noinline function _cuda_test_roma_mp_case1(sf, roma_ckpt, ctx_mp)
+    st = NeuralFeatures.SafeTensors
+    img1_a = st.read_tensor(sf, "roma_case1_img_a")::Array{Float32,4}
+    img1_b = st.read_tensor(sf, "roma_case1_img_b")::Array{Float32,4}
+    pt_warp1 = st.read_tensor(sf, "roma_case1_warp_px")::Array{Float32,3}
+    pt_conf1 = st.read_tensor(sf, "roma_case1_conf")::Matrix{Float32}
+    roma_mp_c = prepare(
+        NeuralFeatures.RoMa(; variant = :outdoor, coarse_size = (112, 140), upsample_size = (160, 200), upsample = false);
+        context = ctx_mp,
+        checkpoint_path = roma_ckpt,
+    )
+    dw1_mp = NeuralFeatures.to_host(match_images(roma_mp_c, NeuralFeatures.ImageTensor(CUDA.CuArray(img1_a), :WHCB), NeuralFeatures.ImageTensor(CUDA.CuArray(img1_b), :WHCB)))
+    @test all(isfinite, dw1_mp.warp) && all(isfinite, dw1_mp.confidence)
+    @test all(c -> 0.0f0 <= c <= 1.0f0, dw1_mp.confidence)
+    @test sum(abs, dw1_mp.confidence .- pt_conf1) / length(pt_conf1) < 2.0f-2
+    @test sum(abs, dw1_mp.warp .- pt_warp1) / length(pt_warp1) < 3.0f0
+    return nothing
+end
+
+@noinline function _cuda_test_roma_default(roma_ckpt, ctx, max_pool_bytes::Int)
+    it_def_a = NeuralFeatures.ImageTensor(CUDA.CuArray(zeros(Float32, 640, 480, 3, 1)), :WHCB)
+    it_def_b = NeuralFeatures.ImageTensor(CUDA.CuArray(zeros(Float32, 640, 480, 3, 1)), :WHCB)
+    roma_def = prepare(NeuralFeatures.RoMa(; variant = :outdoor); context = ctx, checkpoint_path = roma_ckpt)
+    ws_def = NeuralFeatures.workspace(roma_def; height = 480, width = 640, batch = 1)
+    dw_def = NeuralFeatures.match_images!(ws_def, roma_def, it_def_a, it_def_b)
+    CUDA.synchronize()
+    @test size(dw_def.warp) == (2, 864, 864)
+    @test all(isfinite, dw_def.confidence)
+    @test CUDA.used_memory() < max_pool_bytes
+    return nothing
+end
+
+@testset "Full RoMa Outdoor CUDA Parity, MixedPrecision & 8GB Memory Budget (RTX 4070)" begin
+    CUDA.allowscalar(false)
+    dl_dir = joinpath(@__DIR__, "..", "fixtures", "downloads")
+    roma_ckpt = joinpath(dl_dir, "roma_outdoor.safetensors")
+    golden_path = joinpath(dl_dir, "phase3c_golden.safetensors")
+
+    if !(isfile(roma_ckpt) && isfile(golden_path))
+        @info "Skipping Phase 3C Full RoMa CUDA parity tests (downloaded fixtures not present)"
+        @test true
+    else
+        GC.gc(true)
+        CUDA.reclaim()
+        st = NeuralFeatures.SafeTensors
+        sf = st.load_safetensors(golden_path)
+        ctx_fp32 = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = 0); precision = NeuralFeatures.FP32())
+        ctx_mp = NeuralFeatures.InferenceContext(
+            NeuralFeatures.CUDABackend(; device = 0);
+            precision = NeuralFeatures.MixedPrecision(NeuralFeatures.FP16(), NeuralFeatures.FP32()),
+        )
+
+        _cuda_test_roma_case1(sf, roma_ckpt, ctx_fp32)
+        GC.gc(true); CUDA.reclaim()
+
+        _cuda_test_roma_case2(sf, roma_ckpt, ctx_fp32)
+        GC.gc(true); CUDA.reclaim()
+
+        _cuda_test_roma_default(roma_ckpt, ctx_fp32, 4 * 1024^3)
+        GC.gc(true); CUDA.reclaim()
+
+        _cuda_test_roma_mp_case1(sf, roma_ckpt, ctx_mp)
+        GC.gc(true); CUDA.reclaim()
+
+        _cuda_test_roma_default(roma_ckpt, ctx_mp, 3 * 1024^3)
+        sf = nothing
+        GC.gc(true); CUDA.reclaim()
+    end
+end
