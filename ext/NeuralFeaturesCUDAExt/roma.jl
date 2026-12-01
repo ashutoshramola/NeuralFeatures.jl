@@ -896,8 +896,7 @@ function _roma_match_images_cuda(
     (wb == ws.width_b && hb == ws.height_b) || throw(
         DimensionMismatch("Workspace sized for image B ($(ws.height_b), $(ws.width_b)), got ($hb, $wb)"),
     )
-    (ws.coarse_size == spec.coarse_size && ws.upsample_size == spec.upsample_size && ws.upsample == spec.upsample) ||
-        throw(ArgumentError("Workspace RoMa resolution config does not match model spec"))
+    NeuralFeatures._check_roma_config(ws, spec)
 
     _roma_preprocess_cuda!(ws.in_a_c, ws.in_a_c_f32, img_a, ws.img_a_gpu3, ws.img_a_gpu1, ws.rgb_a_tmp)
     _roma_preprocess_cuda!(ws.in_b_c, ws.in_b_c_f32, img_b, ws.img_b_gpu3, ws.img_b_gpu1, ws.rgb_b_tmp)

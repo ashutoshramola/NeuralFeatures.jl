@@ -113,16 +113,44 @@ function NeuralFeatures._match_encoded(
     end
 end
 
+function _with_cached_cuda_workspace(lease, ws, model, a, b)
+    NeuralFeatures._check_pair_size(ws, a, b)
+    ws.device == model.context.backend.device || throw(ArgumentError("workspace CUDA device differs from the model"))
+    model.spec isa NeuralFeatures.RoMa && NeuralFeatures._check_roma_config(ws, model.spec)
+    return CUDA.device!(ws.device) do
+        lease(ws) do leased
+            try
+                _decode_cached_cuda(leased, model, a, b)
+            finally
+                # Complete queued reads and writes before another task can lease these buffers.
+                CUDA.synchronize()
+            end
+        end
+    end
+end
+
 function NeuralFeatures._match_encoded(
     model::NeuralFeatures.PreparedModel{NeuralFeatures.LoFTR,NeuralFeatures.CUDABackend},
     a::NeuralFeatures.EncodedImage, b::NeuralFeatures.EncodedImage,
 )
     return CUDA.device!(model.context.backend.device) do
         ws = loftr_cuda_workspace(model, a.image_size..., b.image_size...)
-        NeuralFeatures._load_loftr_encoding!(ws.fpn_a, a.data)
-        NeuralFeatures._load_loftr_encoding!(ws.fpn_b, b.data)
-        _loftr_match_features_cuda(ws, model.weights, model.spec.match_threshold)
+        _decode_cached_cuda(ws, model, a, b)
     end
+end
+
+function _decode_cached_cuda(ws::LoFTRCUDAWorkspace, model, a, b)
+    NeuralFeatures._load_loftr_encoding!(ws.fpn_a, a.data)
+    NeuralFeatures._load_loftr_encoding!(ws.fpn_b, b.data)
+    _loftr_match_features_cuda(ws, model.weights, model.spec.match_threshold)
+end
+
+function NeuralFeatures._reuse_encoded!(
+    ws::LoFTRCUDAWorkspace{T},
+    model::NeuralFeatures.PreparedModel{NeuralFeatures.LoFTR,NeuralFeatures.CUDABackend,P,<:LoFTRCUDAWeights{T}},
+    a, b,
+) where {P,T}
+    return _with_cached_cuda_workspace(_with_loftr_cuda_lease, ws, model, a, b)
 end
 
 function _load_tiny_roma_encoding_cuda!(bb, data)
@@ -139,10 +167,22 @@ function NeuralFeatures._match_encoded(
 )
     return CUDA.device!(model.context.backend.device) do
         ws = tiny_roma_cuda_workspace(model, a.image_size..., b.image_size...)
-        _load_tiny_roma_encoding_cuda!(ws.bb_a, a.data)
-        _load_tiny_roma_encoding_cuda!(ws.bb_b, b.data)
-        _tiny_roma_match_features_cuda(ws, model.weights, model.spec.exact_softmax)
+        _decode_cached_cuda(ws, model, a, b)
     end
+end
+
+function _decode_cached_cuda(ws::TinyRoMaCUDAWorkspace, model, a, b)
+    _load_tiny_roma_encoding_cuda!(ws.bb_a, a.data)
+    _load_tiny_roma_encoding_cuda!(ws.bb_b, b.data)
+    _tiny_roma_match_features_cuda(ws, model.weights, model.spec.exact_softmax)
+end
+
+function NeuralFeatures._reuse_encoded!(
+    ws::TinyRoMaCUDAWorkspace{T},
+    model::NeuralFeatures.PreparedModel{NeuralFeatures.TinyRoMa,NeuralFeatures.CUDABackend,P,<:TinyRoMaCUDAWeights{T}},
+    a, b,
+) where {P,T}
+    return _with_cached_cuda_workspace(_with_tiny_roma_cuda_lease, ws, model, a, b)
 end
 
 function NeuralFeatures._match_encoded(
@@ -151,7 +191,19 @@ function NeuralFeatures._match_encoded(
 )
     return CUDA.device!(model.context.backend.device) do
         ws = roma_cuda_workspace(model, a.image_size..., b.image_size...)
-        NeuralFeatures._load_roma_pair!(ws, a.data, b.data)
-        _roma_match_features_cuda(ws, model.weights)
+        _decode_cached_cuda(ws, model, a, b)
     end
+end
+
+function _decode_cached_cuda(ws::RoMaCUDAWorkspace, model, a, b)
+    NeuralFeatures._load_roma_pair!(ws, a.data, b.data)
+    _roma_match_features_cuda(ws, model.weights)
+end
+
+function NeuralFeatures._reuse_encoded!(
+    ws::RoMaCUDAWorkspace{T},
+    model::NeuralFeatures.PreparedModel{NeuralFeatures.RoMa,NeuralFeatures.CUDABackend,P,<:RoMaCUDAWeights{T}},
+    a, b,
+) where {P,T}
+    return _with_cached_cuda_workspace(_with_roma_cuda_lease, ws, model, a, b)
 end

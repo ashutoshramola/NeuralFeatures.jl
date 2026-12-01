@@ -830,6 +830,8 @@ end
     end
 end
 
+include("../encoded_workspace.jl")
+
 @noinline function _cuda_phase5_cache_check(model, a, b, device_a, device_b)
     ea = @inferred NeuralFeatures.encode_image(model, device_a)
     eb = NeuralFeatures.encode_image(model, device_b)
@@ -841,6 +843,9 @@ end
         @test result.keypoints_a isa CuMatrix && result.keypoints_b isa CuMatrix && result.scores isa CuVector
     end
     _cuda_phase5_compare(NeuralFeatures.to_host(result), expected)
+    if !(model.spec isa NeuralFeatures.XFeatStar)
+        _check_encoded_workspace(model, ea, eb, a, b, expected, _cuda_phase5_compare)
+    end
     cache = NeuralFeatures.FeatureCache(model; max_entries=2)
     @test NeuralFeatures.encode_image(cache, :a, device_a).image_size == size(a)
     NeuralFeatures.encode_image(cache, :b, device_b)

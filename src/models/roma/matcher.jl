@@ -75,8 +75,7 @@ function _roma_match_images_cpu(
     (wb == ws.width_b && hb == ws.height_b) || throw(
         DimensionMismatch("Workspace sized for image B ($(ws.height_b), $(ws.width_b)), got ($hb, $wb)"),
     )
-    (ws.coarse_size == spec.coarse_size && ws.upsample_size == spec.upsample_size && ws.upsample == spec.upsample) ||
-        throw(ArgumentError("Workspace RoMa resolution config does not match model spec"))
+    _check_roma_config(ws, spec)
 
     _roma_forward_cpu!(ws, weights, img_a_whcb, img_b_whcb)
     return _roma_dense_result_cpu(ws)

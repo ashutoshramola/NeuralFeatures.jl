@@ -1,3 +1,5 @@
+include("encoded_workspace.jl")
+
 struct _Phase5MarkerSpec <: NeuralFeatures.AbstractImageMatcherSpec
     size_a::Tuple{Int,Int}
     size_b::Tuple{Int,Int}
@@ -65,6 +67,9 @@ function _phase5_check_cache_parity(model, a, b)
     actual = NeuralFeatures.match_encoded(model, ea, eb)
     expected = match_images(model, a, b)
     _phase5_compare(actual, expected)
+    if !(model.spec isa NeuralFeatures.XFeatStar)
+        _check_encoded_workspace(model, ea, eb, a, b, expected, _phase5_compare)
+    end
     return actual
 end
 
@@ -152,6 +157,24 @@ end
         wrong = NeuralFeatures.EncodedImage(first.spec, NeuralFeatures.InferenceContext(; precision=NeuralFeatures.FP16()),
                                            first.image_size, first.data)
         @test_throws ArgumentError NeuralFeatures.match_encoded(model, first, wrong)
+    end
+
+    @testset "Encoded matching rejects incompatible workspaces before decoding" begin
+        ctx = NeuralFeatures.InferenceContext()
+        spec = NeuralFeatures.TinyRoMa()
+        model = NeuralFeatures.PreparedModel(spec, ctx, nothing)
+        ws = NeuralFeatures.TinyRoMaCPUWorkspace(32, 40)
+        bb = ws.bb_a
+        data = NeuralFeatures._TinyRoMaEncoding(bb.b1_0, bb.b1_2, bb.b2_1, bb.feats)
+        enc = NeuralFeatures.EncodedImage(spec, ctx, (32, 40), data)
+        wrong_size = NeuralFeatures.EncodedImage(spec, ctx, (40, 32), data)
+        @test_throws DimensionMismatch NeuralFeatures.match_encoded!(ws, model, enc, wrong_size)
+        @test_throws ArgumentError NeuralFeatures.match_encoded!(NeuralFeatures.CPUWorkspace(), model, enc, enc)
+        other = NeuralFeatures.PreparedModel(NeuralFeatures.TinyRoMa(; exact_softmax=true), ctx, nothing)
+        @test_throws ArgumentError NeuralFeatures.match_encoded!(ws, other, enc, enc)
+        NeuralFeatures._with_tiny_roma_lease(ws) do leased
+            @test_throws ErrorException NeuralFeatures.match_encoded!(leased, model, enc, enc)
+        end
     end
 
     @testset "Checkpoint-backed CPU matchers" begin
