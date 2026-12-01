@@ -158,6 +158,18 @@ end
 _encoded_pair_workspace(model, a::EncodedImage, b::EncodedImage) =
     workspace(model; height=a.image_size[1], width=a.image_size[2], height_b=b.image_size[1], width_b=b.image_size[2])
 
+function _check_pair_size(ws, a::EncodedImage, b::EncodedImage)
+    a.image_size == (ws.height_a, ws.width_a) && b.image_size == (ws.height_b, ws.width_b) ||
+        throw(DimensionMismatch("encoded image sizes do not match the pair workspace"))
+    return nothing
+end
+
+function _check_roma_config(ws, spec::RoMa)
+    (ws.coarse_size, ws.upsample_size, ws.upsample) == (spec.coarse_size, spec.upsample_size, spec.upsample) ||
+        throw(ArgumentError("workspace RoMa resolution config differs from the model"))
+    return nothing
+end
+
 function _load_loftr_encoding!(fpn, data::_LoFTREncoding)
     copyto!(fpn.feat_c, data.feat_c)
     copyto!(fpn.feat_f, data.feat_f)
@@ -200,26 +212,79 @@ function _match_encoded(model::PreparedModel{XFeatStar,CPU}, a::EncodedImage, b:
     return _xfeat_match_dense_cpu(model, _xfeat_dense_tuple(a.data), _xfeat_dense_tuple(b.data))
 end
 
-function _match_encoded(model::PreparedModel{LoFTR,CPU}, a::EncodedImage, b::EncodedImage)
-    ws = _encoded_pair_workspace(model, a, b)
+function _reuse_encoded!(ws::LoFTRCPUWorkspace, model::PreparedModel{LoFTR,CPU}, a, b)
+    _check_pair_size(ws, a, b)
+    return _with_loftr_lease(ws) do leased
+        _decode_encoded(leased, model, a, b)
+    end
+end
+
+function _decode_encoded(ws::LoFTRCPUWorkspace, model, a, b)
     _load_loftr_encoding!(ws.fpn_a, a.data)
     _load_loftr_encoding!(ws.fpn_b, b.data)
     return _loftr_match_features_cpu(ws, model.weights, model.spec.match_threshold)
 end
 
-function _match_encoded(model::PreparedModel{TinyRoMa,CPU}, a::EncodedImage, b::EncodedImage)
-    ws = _encoded_pair_workspace(model, a, b)
+function _reuse_encoded!(ws::TinyRoMaCPUWorkspace, model::PreparedModel{TinyRoMa,CPU}, a, b)
+    _check_pair_size(ws, a, b)
+    return _with_tiny_roma_lease(ws) do leased
+        _decode_encoded(leased, model, a, b)
+    end
+end
+
+function _decode_encoded(ws::TinyRoMaCPUWorkspace, model, a, b)
     _load_tiny_roma_encoding!(ws.bb_a, a.data)
     _load_tiny_roma_encoding!(ws.bb_b, b.data)
     _tiny_roma_decode_cpu!(ws, model.weights, model.spec.exact_softmax)
     return _tiny_roma_dense_result_cpu(ws)
 end
 
-function _match_encoded(model::PreparedModel{RoMa,CPU}, a::EncodedImage, b::EncodedImage)
-    ws = _encoded_pair_workspace(model, a, b)
+function _reuse_encoded!(ws::RoMaCPUWorkspace, model::PreparedModel{RoMa,CPU}, a, b)
+    _check_pair_size(ws, a, b)
+    _check_roma_config(ws, model.spec)
+    return _with_roma_lease(ws) do leased
+        _decode_encoded(leased, model, a, b)
+    end
+end
+
+function _decode_encoded(ws::RoMaCPUWorkspace, model, a, b)
     _load_roma_pair!(ws, a.data, b.data)
     _roma_decode_cpu!(ws, model.weights)
     return _roma_dense_result_cpu(ws)
+end
+
+function _match_encoded(model::PreparedModel{<:Union{LoFTR,TinyRoMa,RoMa},CPU}, a::EncodedImage, b::EncodedImage)
+    return _decode_encoded(_encoded_pair_workspace(model, a, b), model, a, b)
+end
+
+function _reuse_encoded!(ws::LightGlueWorkspace{B}, model::PreparedModel{<:FeaturePipeline{<:Any,LightGlue},B},
+                         a, b) where {B}
+    matches = match_features!(ws, model.weights.matcher, a.data, b.data)
+    return _gather_pipeline_coordinates(a.data, b.data, matches)
+end
+
+_reuse_encoded!(ws::FeaturePipelineWorkspace, model::PreparedModel{<:FeaturePipeline}, a, b) =
+    _reuse_encoded!(ws.matcher_ws, model, a, b)
+
+_reuse_encoded!(ws, model, a, b) = throw(ArgumentError("incompatible workspace for cached matching with $(typeof(model.spec))"))
+
+"""
+    match_encoded!(ws, model, a::EncodedImage, b::EncodedImage)
+
+Match two snapshots using caller-owned scratch. LoFTR, TinyRoMa and RoMa take the
+same fixed-size CPU or CUDA workspace as `match_images!`. A LightGlue feature
+pipeline accepts its pipeline workspace or just its LightGlue matcher workspace;
+set the keypoint capacities to accommodate both snapshots. The sparse matcher
+uses descriptor counts and accepts different image sizes.
+
+Results own their buffers and may be kept across calls. Use one workspace per
+concurrent match. Use [`match_encoded`](@ref) to allocate scratch automatically.
+"""
+function match_encoded!(ws::AbstractWorkspace, model::PreparedModel{<:AbstractImageMatcherSpec},
+                        a::EncodedImage, b::EncodedImage)
+    _check_encoding(model, a)
+    _check_encoding(model, b)
+    return _reuse_encoded!(ws, model, a, b)
 end
 
 """
