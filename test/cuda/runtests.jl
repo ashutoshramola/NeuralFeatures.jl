@@ -964,5 +964,85 @@ end
             end
             GC.gc(true); CUDA.reclaim()
         end
+
+        @testset "v0.1.2 CUDA input dispatch & MNN pipelines" begin
+            if isfile(paths.xfeat)
+                xf_cuda = NeuralFeatures.prepare(NeuralFeatures.XFeat(; top_k=256); context=ctx, checkpoint_path=paths.xfeat)
+                xfs_cuda = NeuralFeatures.prepare(
+                    NeuralFeatures.XFeatStar(; top_k=256, confidence_threshold=0.12);
+                    context=ctx, checkpoint_path=paths.xfeat,
+                )
+                ga = CUDA.CuArray(a)
+                gb = CUDA.CuArray(b)
+                ga_u8 = CUDA.CuArray(round.(UInt8, clamp.(a, 0f0, 1f0) .* 255f0))
+                gb_u8 = CUDA.CuArray(round.(UInt8, clamp.(b, 0f0, 1f0) .* 255f0))
+
+                fa_gpu = NeuralFeatures.extract(xf_cuda, ga)
+                fa_host = NeuralFeatures.extract(xf_cuda, a)
+                @test Array(fa_gpu.keypoints) == Array(fa_host.keypoints)
+                @test Array(fa_gpu.descriptors) == Array(fa_host.descriptors)
+                @test !isempty(NeuralFeatures.extract(xf_cuda, ga_u8).scores)
+
+                res_gpu = NeuralFeatures.match_images(xfs_cuda, ga, gb)
+                res_host = NeuralFeatures.match_images(xfs_cuda, a, b)
+                @test Array(res_gpu.keypoints_a) == Array(res_host.keypoints_a)
+                @test Array(res_gpu.keypoints_b) == Array(res_host.keypoints_b)
+                @test Array(res_gpu.scores) == Array(res_host.scores)
+                res_enc = NeuralFeatures.match_encoded(
+                    xfs_cuda, NeuralFeatures.encode_image(xfs_cuda, ga), NeuralFeatures.encode_image(xfs_cuda, gb),
+                )
+                @test Array(res_enc.scores) == Array(res_gpu.scores)
+                @test !isempty(NeuralFeatures.match_images(xfs_cuda, ga_u8, gb_u8).scores)
+
+                host_whcb = permutedims(cat(a, b; dims=4), (2, 1, 3, 4))
+                host_view_a = NeuralFeatures.ImageTensor(view(host_whcb, :, :, :, 1:1), :WHCB)
+                host_view_b = NeuralFeatures.ImageTensor(view(host_whcb, :, :, :, 2:2), :WHCB)
+                @test Array(NeuralFeatures.extract(xf_cuda, host_view_a).keypoints) == Array(fa_host.keypoints)
+                @test Array(NeuralFeatures.match_images(xfs_cuda, host_view_a, host_view_b).scores) == Array(res_host.scores)
+
+                cu_whcb = CUDA.CuArray(host_whcb)
+                cu_view_a = NeuralFeatures.ImageTensor(view(cu_whcb, :, :, :, 1:1), :WHCB)
+                cu_view_b = NeuralFeatures.ImageTensor(view(cu_whcb, :, :, :, 2:2), :WHCB)
+                @test Array(NeuralFeatures.match_images(xfs_cuda, cu_view_a, cu_view_b).scores) == Array(res_host.scores)
+
+                cu_hwc_a = NeuralFeatures.ImageTensor(CUDA.CuArray(repeat(a, 1, 1, 3)), :HWC)
+                cu_hwc_b = NeuralFeatures.ImageTensor(CUDA.CuArray(repeat(b, 1, 1, 3)), :HWC)
+                @test !isempty(NeuralFeatures.match_images(xfs_cuda, cu_hwc_a, cu_hwc_b).scores)
+            end
+
+            if isfile(paths.aliked)
+                al_mnn = NeuralFeatures.prepare(
+                    NeuralFeatures.FeaturePipeline(NeuralFeatures.ALIKED(; max_keypoints=128), NeuralFeatures.MutualNearestNeighbors());
+                    context=ctx, checkpoint_path=(extractor=paths.aliked,),
+                )
+                al_cm = NeuralFeatures.match_images(al_mnn, a, b)
+                al_enc = NeuralFeatures.match_encoded(al_mnn, NeuralFeatures.encode_image(al_mnn, a), NeuralFeatures.encode_image(al_mnn, b))
+                @test !isempty(al_cm.scores)
+                @test Array(al_enc.scores) == Array(al_cm.scores)
+            end
+
+            sp_path = joinpath(dl, "superpoint.safetensors")
+            if isfile(sp_path)
+                sq_a = Float32[(((x ÷ 12) + (y ÷ 12)) % 2 == 0 ? 0.9f0 : 0.1f0) for y in 1:128, x in 1:160]
+                sq_b = circshift(sq_a, (0, 8))
+                sp_mnn = NeuralFeatures.prepare(
+                    NeuralFeatures.FeaturePipeline(NeuralFeatures.SuperPoint(; max_keypoints=128), NeuralFeatures.MutualNearestNeighbors());
+                    context=ctx, checkpoint_path=(extractor=sp_path,),
+                )
+                sp_cm = NeuralFeatures.match_images(sp_mnn, sq_a, sq_b)
+                sp_enc = NeuralFeatures.match_encoded(sp_mnn, NeuralFeatures.encode_image(sp_mnn, sq_a), NeuralFeatures.encode_image(sp_mnn, sq_b))
+                @test !isempty(sp_cm.scores)
+                @test Array(sp_enc.scores) == Array(sp_cm.scores)
+            end
+
+            fa_al_gpu = NeuralFeatures.Features(
+                NeuralFeatures.ALIKEDDescriptor(), CUDA.zeros(Float32, 2, 2), CUDA.ones(Float32, 2), CUDA.zeros(Float32, 128, 2), (64, 64),
+            )
+            fb_sp_gpu = NeuralFeatures.Features(
+                NeuralFeatures.SuperPointDescriptor(), CUDA.zeros(Float32, 2, 2), CUDA.ones(Float32, 2), CUDA.zeros(Float32, 256, 2), (64, 64),
+            )
+            @test_throws ArgumentError NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa_al_gpu, fb_sp_gpu)
+            GC.gc(true); CUDA.reclaim()
+        end
     end
 end

@@ -321,5 +321,37 @@ end
         empty = NeuralFeatures.CoordinateMatches(zeros(Float32, 2, 0), zeros(Float32, 2, 0), Float32[])
         verified = NeuralFeatures.verify_matches(empty)
         @test verified.inlier_ratio == 0f0 && isempty(NeuralFeatures.filter_inliers(empty, verified).scores)
+
+        @testset "v0.1.2 RANSAC confidence & refinement support" begin
+            @test NeuralFeatures._geometry_iteration_limit(2000, 8, 9, 8, 0.995) == 45
+            @test NeuralFeatures._geometry_iteration_limit(2000, 4, 5, 4, 0.995) == 24
+            @test NeuralFeatures._geometry_iteration_limit(2000, 9, 9, 8, 0.995) == 1
+            @test NeuralFeatures._geometry_iteration_limit(2000, 7, 9, 8, 0.995) == 2000
+
+            for seed_i in 1:12
+                rng9 = Random.Xoshiro(800 + seed_i)
+                a9, b9, _ = _test_stereo_case(rng9, 9)
+                na9 = a9 .+ 0.25 .* randn(rng9, size(a9))
+                nb9 = b9 .+ 0.25 .* randn(rng9, size(b9))
+                nb9[:, 9] .+= [80.0, -60.0]
+                res9 = NeuralFeatures.estimate_fundamental(
+                    na9, nb9; threshold=1.0, lo_iters=0, refine=true, seed=UInt64(seed_i),
+                )
+                @test count(res9.inliers) == res9.num_inliers
+                if !iszero(res9.matrix)
+                    @test res9.num_inliers >= 8
+                else
+                    @test res9.num_inliers == 0
+                end
+            end
+
+            h5 = [1.02 -0.03 10.0; 0.04 0.99 -6.0; 0.0002 -0.0001 1.0]
+            a5 = vcat(40 .+ 500 .* rand(Random.Xoshiro(17), 1, 5), 30 .+ 400 .* rand(Random.Xoshiro(18), 1, 5))
+            b5 = _test_homography_project(h5, a5)
+            b5[:, 5] .+= [60.0, -45.0]
+            resh = NeuralFeatures.estimate_homography(a5, b5; threshold=1.0, lo_iters=0, refine=true)
+            @test count(resh.inliers) == resh.num_inliers
+            @test iszero(resh.matrix) || resh.num_inliers >= 4
+        end
     end
 end

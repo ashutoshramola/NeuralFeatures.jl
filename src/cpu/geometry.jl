@@ -325,8 +325,14 @@ function _geometry_local_optimize(model, a, b, valid, best, cost, count, cap, sa
 end
 
 function _geometry_iteration_limit(limit::Int, n::Int, total::Int, sample_size::Int, confidence::Float64)
-    p = (n / total)^sample_size
-    p == 1.0 && return 1
+    n < sample_size && return limit
+    n >= total && return 1
+    p = 1.0
+    @inbounds for k in 0:(sample_size - 1)
+        p *= (n - k) / (total - k)
+    end
+    p <= 0.0 && return limit
+    p >= 1.0 && return 1
     bound = log1p(-confidence) / log1p(-p)
     return 1.0 <= bound < limit ? ceil(Int, bound) : bound < 1.0 ? 1 : limit
 end
@@ -381,7 +387,7 @@ function _estimate_geometry(model::Val{S}, sample_size::Int, pts_a, pts_b, thres
         candidate = _geometry_candidate(model, a, b, findall(mask))
         if candidate !== nothing
             c, n = _geometry_score!(nothing, model, candidate, a, b, valid, cap)
-            if lo_iters == 0 ? (n >= count || c < cost) : _geometry_better(c, n, cost, count, sample_size)
+            if lo_iters == 0 ? (n >= sample_size && (n >= count || c < cost)) : _geometry_better(c, n, cost, count, sample_size)
                 best, count = candidate, n
                 _geometry_score!(mask, model, best, a, b, valid, cap)
             end

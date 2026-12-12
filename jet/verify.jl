@@ -65,6 +65,23 @@ end
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32(it_hwc)
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32(it_whcb)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32(it_whcb)
+
+        host_view = NeuralFeatures.ImageTensor(view(zeros(Float32, 8, 8, 3, 2), :, :, :, 1:1), :WHCB)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._cuda_img_input(host_view)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._cuda_img_input(host_view)
+
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._geometry_iteration_limit(2000, 8, 9, 8, 0.995)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._geometry_iteration_limit(2000, 8, 9, 8, 0.995)
+
+        fa_al = NeuralFeatures.Features(NeuralFeatures.ALIKEDDescriptor(), zeros(Float32, 2, 4), ones(Float32, 4), zeros(Float32, 128, 4), (32, 32))
+        fb_al = NeuralFeatures.Features(NeuralFeatures.ALIKEDDescriptor(), zeros(Float32, 2, 4), ones(Float32, 4), zeros(Float32, 128, 4), (32, 32))
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa_al, fb_al)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa_al, fb_al)
+
+        fa_sp = NeuralFeatures.Features(NeuralFeatures.SuperPointDescriptor(), zeros(Float32, 2, 4), ones(Float32, 4), zeros(Float32, 256, 4), (32, 32))
+        fb_sp = NeuralFeatures.Features(NeuralFeatures.SuperPointDescriptor(), zeros(Float32, 2, 4), ones(Float32, 4), zeros(Float32, 256, 4), (32, 32))
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa_sp, fb_sp)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa_sp, fb_sp)
     end
 
     @testset "CPU Operators JET Analysis" begin

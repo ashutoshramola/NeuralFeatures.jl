@@ -5,26 +5,38 @@ _phase5_cuda_input(image::CUDA.AnyCuArray{<:Real,2}) = _phase5_cuda_input(Neural
 
 function _phase5_cuda_input(image::NeuralFeatures.ImageTensor{T,N,A})::_Phase5CuArray{Float32,4} where {T<:Real,N,A<:CUDA.AnyCuArray{T,N}}
     source = image.data
-    if image.layout === :WHCB && source isa _Phase5CuArray{Float32,4}
-        return source
+    return CUDA.device!(_dense_warp_cuda_device(source)) do
+        if image.layout === :WHCB && source isa _Phase5CuArray{Float32,4}
+            return source
+        end
+        data = if source isa _Phase5CuArray{Float32,N}
+            source
+        elseif T === Float32
+            CUDA.CuArray(source)
+        else
+            NeuralFeatures._img_f32.(source)
+        end
+        layout = image.layout
+        out = if layout === :HW
+            reshape(permutedims(data, (2, 1)), size(data, 2), size(data, 1), 1, 1)
+        elseif layout === :HWC
+            reshape(permutedims(data, (2, 1, 3)), size(data, 2), size(data, 1), size(data, 3), 1)
+        elseif layout === :CHW
+            reshape(permutedims(data, (3, 2, 1)), size(data, 3), size(data, 2), size(data, 1), 1)
+        elseif layout === :WHC
+            reshape(data, size(data, 1), size(data, 2), size(data, 3), 1)
+        elseif layout === :NCHW
+            permutedims(data, (4, 3, 2, 1))
+        else
+            data
+        end
+        return out isa _Phase5CuArray{Float32,4} ? out : CUDA.CuArray(out)
     end
-    data = T === Float32 ? source : NeuralFeatures._img_f32.(source)
-    layout = image.layout
-    out = if layout === :HW
-        reshape(permutedims(data, (2, 1)), size(data, 2), size(data, 1), 1, 1)
-    elseif layout === :HWC
-        reshape(permutedims(data, (2, 1, 3)), size(data, 2), size(data, 1), size(data, 3), 1)
-    elseif layout === :CHW
-        reshape(permutedims(data, (3, 2, 1)), size(data, 3), size(data, 2), size(data, 1), 1)
-    elseif layout === :WHC
-        reshape(data, size(data, 1), size(data, 2), size(data, 3), 1)
-    elseif layout === :NCHW
-        permutedims(data, (4, 3, 2, 1))
-    else
-        data
-    end
-    return out isa _Phase5CuArray{Float32,4} ? out : CUDA.CuArray(out)
 end
+
+NeuralFeatures._cuda_img_input(image::CUDA.AnyCuArray{<:Real,2}) = _phase5_cuda_input(image)
+NeuralFeatures._cuda_img_input(image::NeuralFeatures.ImageTensor{T,N,A}) where {T<:Real,N,A<:CUDA.AnyCuArray{T,N}} =
+    _phase5_cuda_input(image)
 
 NeuralFeatures._multiscale_resize!(dst::CUDA.CuArray{Float32,4}, src::CUDA.CuArray{Float32,4}) =
     cuda_resize_bilinear!(dst, src)

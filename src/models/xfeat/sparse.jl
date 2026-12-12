@@ -218,11 +218,13 @@ end
 
 function match_features(
     matcher::MutualNearestNeighbors,
-    features_a::Features{XFeatDescriptor,Matrix{Float32},Vector{Float32},Matrix{Float32}},
-    features_b::Features{XFeatDescriptor,Matrix{Float32},Vector{Float32},Matrix{Float32}},
-)::SparseMatches{Vector{Int32},Vector{Float32}}
-    m = size(features_a.descriptors, 2)
-    n = size(features_b.descriptors, 2)
+    features_a::Features{F,Matrix{Float32},Vector{Float32},Matrix{Float32}},
+    features_b::Features{F,Matrix{Float32},Vector{Float32},Matrix{Float32}},
+)::SparseMatches{Vector{Int32},Vector{Float32}} where {F<:DescriptorFamily}
+    da, db = features_a.descriptors, features_b.descriptors
+    size(da, 1) == size(db, 1) || throw(DimensionMismatch("descriptor widths differ"))
+    m = size(da, 2)
+    n = size(db, 2)
     cap = min(m, n)
     idx_a = Vector{Int32}(undef, cap)
     idx_b = Vector{Int32}(undef, cap)
@@ -232,8 +234,8 @@ function match_features(
         idx_a,
         idx_b,
         scores,
-        features_a.descriptors,
-        features_b.descriptors,
+        da,
+        db,
         scratch;
         min_score = matcher.min_score,
     )
@@ -245,12 +247,22 @@ end
 
 function match_features(
     matcher::MutualNearestNeighbors,
-    features_a::Features{XFeatDescriptor},
-    features_b::Features{XFeatDescriptor},
-)
+    features_a::Features{F},
+    features_b::Features{F},
+) where {F<:DescriptorFamily}
+    size(features_a.descriptors, 1) == size(features_b.descriptors, 1) ||
+        throw(DimensionMismatch("descriptor widths differ"))
     ext = _cuda_ext()
     ext !== nothing && return Base.invokelatest(ext.match_features_cuda, matcher, features_a, features_b)
     return match_features(matcher, to_host(features_a), to_host(features_b))
+end
+
+function match_features(
+    ::MutualNearestNeighbors,
+    features_a::Features{F1},
+    features_b::Features{F2},
+) where {F1<:DescriptorFamily,F2<:DescriptorFamily}
+    throw(ArgumentError("MutualNearestNeighbors requires matching descriptor families (got $F1 and $F2)"))
 end
 
 function match_images(

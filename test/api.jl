@@ -150,4 +150,62 @@ end
         m = NF.SparseMatches(Int32[1, 2], Int32[3, 4], Float32[0.9, 0.8])
         @test NF.to_host(m).indices_a == Int32[1, 2]
     end
+
+    @testset "v0.1.2 MNN Families, Host Views & Atomic Artifacts" begin
+        for (fam, dim) in (
+            (NF.XFeatDescriptor(), 64),
+            (NF.ALIKEDDescriptor(), 128),
+            (NF.SuperPointDescriptor(), 256),
+        )
+            da = zeros(Float32, dim, 3)
+            db = zeros(Float32, dim, 3)
+            da[1, 1] = 1f0; da[2, 2] = 1f0; da[3, 3] = 1f0
+            db[1, 2] = 1f0; db[2, 1] = 1f0; db[3, 3] = 1f0
+            fa = NF.Features(fam, zeros(Float32, 2, 3), ones(Float32, 3), da, (64, 64))
+            fb = NF.Features(fam, zeros(Float32, 2, 3), ones(Float32, 3), db, (64, 64))
+            ms = NF.match_features(NF.MutualNearestNeighbors(), fa, fb)
+            @test ms.indices_a == Int32[1, 2, 3]
+            @test ms.indices_b == Int32[2, 1, 3]
+            @test ms.scores == Float32[1, 1, 1]
+        end
+
+        fa_al = NF.Features(NF.ALIKEDDescriptor(), zeros(Float32, 2, 2), ones(Float32, 2), zeros(Float32, 128, 2), (64, 64))
+        fb_sp = NF.Features(NF.SuperPointDescriptor(), zeros(Float32, 2, 2), ones(Float32, 2), zeros(Float32, 256, 2), (64, 64))
+        @test_throws ArgumentError NF.match_features(NF.MutualNearestNeighbors(), fa_al, fb_sp)
+
+        fa_bad = NF.Features(NF.ALIKEDDescriptor(), zeros(Float32, 2, 0), Float32[], zeros(Float32, 64, 0), (64, 64))
+        @test_throws DimensionMismatch NF.match_features(NF.MutualNearestNeighbors(), fa_bad, fa_al)
+
+        v = view(Float32.(reshape(1:(8 * 6 * 3 * 2), 8, 6, 3, 2)), :, :, :, 1:1)
+        out = NF._cuda_img_input(NF.ImageTensor(v, :WHCB))
+        @test out isa Array{Float32,4}
+        @test size(out) == (8, 6, 3, 1)
+        @test out == Array(v)
+
+        mktempdir() do tmp
+            sentinel = joinpath(tmp, "Artifacts.toml")
+            expected = "# sentinel\n[keep]\ngit-tree-sha1 = \"0000000000000000000000000000000000000000\"\n"
+            write(sentinel, expected)
+            root = dirname(@__DIR__)
+            script = joinpath(root, "tools", "build_artifacts.jl")
+            code = """
+            push!(LOAD_PATH, "@stdlib")
+            mod = Module()
+            Base.include(mod, ARGS[1])
+            Base.invokelatest(
+                mod.build_artifacts;
+                dl_dir = ARGS[2],
+                out_dir = ARGS[3],
+                artifacts_toml = ARGS[4],
+            )
+            """
+            cmd = `$(Base.julia_cmd()) --startup-file=no --project=$root -e $code -- $script $(joinpath(tmp, "empty_dl")) $(joinpath(tmp, "out")) $sentinel`
+            err_io = IOBuffer()
+            ok = success(pipeline(cmd; stdout = devnull, stderr = err_io))
+            @test !ok
+            @test occursin("Missing converted SafeTensors checkpoint", String(take!(err_io)))
+            @test isfile(sentinel)
+            @test read(sentinel, String) == expected
+        end
+    end
 end

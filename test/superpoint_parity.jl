@@ -119,6 +119,31 @@ end
             @test cm2.scores == cm.scores
         end
 
+        @testset "FeaturePipeline(SuperPoint, MutualNearestNeighbors)" begin
+            img_a = st.read_tensor(sf, "sp_case1_img_a")::Array{Float32,4}
+            img_b = st.read_tensor(sf, "sp_case1_img_b")::Array{Float32,4}
+            it_a = NeuralFeatures.ImageTensor(img_a, :WHCB)
+            it_b = NeuralFeatures.ImageTensor(img_b, :WHCB)
+
+            mnn_spec = NeuralFeatures.FeaturePipeline(
+                NeuralFeatures.SuperPoint(; max_keypoints = 2048, keypoint_threshold = 0.005f0, nms_radius = 4),
+                NeuralFeatures.MutualNearestNeighbors(),
+            )
+            mnn_pipe = prepare(mnn_spec; context = ctx, checkpoint_path = (extractor = sp_ckpt,))
+            cm = match_images(mnn_pipe, it_a, it_b)
+            @test !isempty(cm.scores)
+
+            w, h, _, _ = size(img_a)
+            ws = NeuralFeatures.workspace(mnn_pipe; height = h, width = w)
+            cm_ws = NeuralFeatures.match_images!(ws, mnn_pipe, it_a, it_b)
+            @test cm_ws.keypoints_a == cm.keypoints_a && cm_ws.scores == cm.scores
+
+            ea = NeuralFeatures.encode_image(mnn_pipe, it_a)
+            eb = NeuralFeatures.encode_image(mnn_pipe, it_b)
+            cm_enc = NeuralFeatures.match_encoded(mnn_pipe, ea, eb)
+            @test cm_enc.keypoints_a == cm.keypoints_a && cm_enc.scores == cm.scores
+        end
+
         sf = nothing
         GC.gc()
     end

@@ -76,13 +76,7 @@ end
     return _to_whcb_f32_convert(data, it.layout)
 end
 
-@inline function _cuda_img_input(image::ImageTensor)
-    data = image.data
-    if image.layout === :WHCB && data isa AbstractArray{Float32,4} && !(data isa Array)
-        return data
-    end
-    return _to_whcb_f32(image)
-end
+@inline _cuda_img_input(image::ImageTensor) = _to_whcb_f32(image)
 @inline _cuda_img_input(image::AbstractMatrix{<:Real}) = _to_whcb_f32(image)
 
 function _channel_mean!(out::Array{Float32,4}, x::Array{Float32,4})

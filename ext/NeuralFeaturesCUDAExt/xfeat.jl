@@ -584,9 +584,11 @@ end
 
 function match_features_cuda(
     matcher::NeuralFeatures.MutualNearestNeighbors,
-    features_a::NeuralFeatures.Features{NeuralFeatures.XFeatDescriptor},
-    features_b::NeuralFeatures.Features{NeuralFeatures.XFeatDescriptor},
-)
+    features_a::NeuralFeatures.Features{F},
+    features_b::NeuralFeatures.Features{F},
+) where {F<:NeuralFeatures.DescriptorFamily}
+    size(features_a.descriptors, 1) == size(features_b.descriptors, 1) ||
+        throw(DimensionMismatch("descriptor widths differ"))
     da = features_a.descriptors isa CUDA.CuMatrix{Float32} ? features_a.descriptors : CUDA.CuMatrix{Float32}(features_a.descriptors)
     db = features_b.descriptors isa CUDA.CuMatrix{Float32} ? features_b.descriptors : CUDA.CuMatrix{Float32}(features_b.descriptors)
     idx_a, idx_b, scores = cuda_mnn_striped(da, db; min_score = matcher.min_score)
