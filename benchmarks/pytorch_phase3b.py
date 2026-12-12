@@ -1,3 +1,4 @@
+import hashlib
 import sys
 import time
 from pathlib import Path
@@ -9,6 +10,17 @@ ROOT = Path(__file__).resolve().parents[1]
 ROMA_REF = ROOT / "tools" / "oracle" / "roma_ref"
 VERLAB_REF = ROOT / "tools" / "oracle" / "verlab_ref"
 CKPT_PTH = ROOT / "test" / "fixtures" / "downloads" / "tiny_roma_v1_outdoor.pth"
+TINY_PTH_SHA256 = "3e2ac3481f754243eb3f5c8ea0358667561f1ce139c3edd03d7d21927ffba30c"
+
+
+def _verify_sha256(path: Path, expected: str) -> None:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    actual = h.hexdigest()
+    if actual != expected:
+        raise RuntimeError(f"SHA256 mismatch for {path}: expected {expected}, got {actual}")
 
 sys.path.insert(0, str(ROMA_REF))
 sys.path.insert(0, str(VERLAB_REF))
@@ -60,8 +72,9 @@ def main() -> None:
     if not CKPT_PTH.exists():
         raise FileNotFoundError(f"Missing {CKPT_PTH}; run tools/oracle/generate_phase3b_fixtures.py first")
 
+    _verify_sha256(CKPT_PTH, TINY_PTH_SHA256)
     model = TinyRoMa(xfeat=XFeatModel(), freeze_xfeat=False, exact_softmax=False)
-    model.load_state_dict(torch.load(CKPT_PTH, map_location="cpu", weights_only=False), strict=True)
+    model.load_state_dict(torch.load(CKPT_PTH, map_location="cpu", weights_only=True), strict=True)
     model.eval()
 
     im_a, im_b = make_pair(480, 640)

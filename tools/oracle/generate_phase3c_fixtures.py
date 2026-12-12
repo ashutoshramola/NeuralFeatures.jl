@@ -1,4 +1,3 @@
-import hashlib
 import os
 import sys
 import types
@@ -8,7 +7,8 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
+
+from _safetensors_io import load_verified_torch_checkpoint, save_deterministic_safetensors, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
 DL_DIR = ROOT / "test" / "fixtures" / "downloads"
@@ -45,14 +45,6 @@ ROMA_FILES = [
 
 IMAGENET_MEAN = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
 IMAGENET_STD = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def fetch_github_file(rel_path: str, dest: Path) -> Path:
@@ -136,8 +128,8 @@ def export_merged_safetensors(roma_sd: dict, dino_sd: dict, out_path: Path, meta
             t = v.detach().cpu().contiguous()
             clean[f"dinov2.{k}"] = t.float() if t.is_floating_point() else t
     clean = dict(sorted(clean.items()))
-    save_file(clean, str(out_path), metadata=meta)
-    print(f"Saved merged SafeTensors -> {out_path.name} ({len(clean)} tensors, sha256={sha256_file(out_path)})")
+    digest = save_deterministic_safetensors(clean, out_path, metadata=meta)
+    print(f"Saved merged SafeTensors -> {out_path.name} ({len(clean)} tensors, sha256={digest})")
 
 
 def make_synthetic_image(h: int, w: int, seed: int) -> torch.Tensor:
@@ -196,20 +188,20 @@ def main() -> None:
 
     roma_pth = fetch_binary(ROMA_OUTDOOR_URL, DL_DIR / "roma_outdoor.pth")
     dino_pth = fetch_binary(DINOV2_URL, DL_DIR / "dinov2_vitl14_pretrain.pth")
-    roma_sha = sha256_file(roma_pth)
-    dino_sha = sha256_file(dino_pth)
-    print(f"roma_outdoor.pth sha256 = {roma_sha}")
-    print(f"dinov2_vitl14_pretrain.pth sha256 = {dino_sha}")
+    roma_sha = "c7a45c80d41ad788a63c641d1b686d7cb3f297f40097c6f4e75039889e5cc8ba"
+    dino_sha = "d5383ea8f4877b2472eb973e0fd72d557c7da5d3611bd527ceeb1d7162cbf428"
+    print(f"roma_outdoor.pth expected sha256 = {roma_sha}")
+    print(f"dinov2_vitl14_pretrain.pth expected sha256 = {dino_sha}")
 
-    roma_sd = torch.load(roma_pth, map_location="cpu", weights_only=False)
-    dino_sd = torch.load(dino_pth, map_location="cpu", weights_only=False)
+    roma_sd = load_verified_torch_checkpoint(roma_pth, roma_sha)
+    dino_sd = load_verified_torch_checkpoint(dino_pth, dino_sha)
 
     st_path = DL_DIR / "roma_outdoor.safetensors"
     export_merged_safetensors(
         roma_sd,
         dino_sd,
         st_path,
-        {"roma_commit": ROMA_COMMIT, "roma_outdoor_sha256": roma_sha, "dinov2_sha256": dino_sha},
+        {"dinov2_sha256": dino_sha, "roma_outdoor_sha256": roma_sha, "roma_commit": ROMA_COMMIT},
     )
 
     from romatch.utils.utils import cls_to_flow_refine
@@ -300,8 +292,8 @@ def main() -> None:
         print(f"roma_case3 (137x195 vs 150x140 @ 112x140): mean_conf={float(conf_3.mean()):.4f} max_conf={float(conf_3.max()):.4f}")
 
     golden_path = DL_DIR / "phase3c_golden.safetensors"
-    save_file(golden, str(golden_path), metadata={"roma_commit": ROMA_COMMIT})
-    print(f"Saved {golden_path.name} ({len(golden)} tensors, sha256={sha256_file(golden_path)})")
+    golden_sha = save_deterministic_safetensors(golden, golden_path, metadata={"roma_commit": ROMA_COMMIT})
+    print(f"Saved {golden_path.name} ({len(golden)} tensors, sha256={golden_sha})")
 
 
 if __name__ == "__main__":

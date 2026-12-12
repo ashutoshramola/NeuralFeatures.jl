@@ -1,3 +1,4 @@
+import hashlib
 import sys
 import time
 import types
@@ -11,6 +12,18 @@ ROOT = Path(__file__).resolve().parents[1]
 ROMA_REF = ROOT / "tools" / "oracle" / "roma_ref"
 ROMA_PTH = ROOT / "test" / "fixtures" / "downloads" / "roma_outdoor.pth"
 DINO_PTH = ROOT / "test" / "fixtures" / "downloads" / "dinov2_vitl14_pretrain.pth"
+ROMA_PTH_SHA256 = "c7a45c80d41ad788a63c641d1b686d7cb3f297f40097c6f4e75039889e5cc8ba"
+DINO_PTH_SHA256 = "d5383ea8f4877b2472eb973e0fd72d557c7da5d3611bd527ceeb1d7162cbf428"
+
+
+def _verify_sha256(path: Path, expected: str) -> None:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    actual = h.hexdigest()
+    if actual != expected:
+        raise RuntimeError(f"SHA256 mismatch for {path}: expected {expected}, got {actual}")
 
 sys.path.insert(0, str(ROMA_REF))
 
@@ -70,9 +83,11 @@ def main() -> None:
     if not (ROMA_PTH.exists() and DINO_PTH.exists()):
         raise FileNotFoundError("Missing Phase 3C checkpoints; run tools/oracle/generate_phase3c_fixtures.py first")
 
+    _verify_sha256(ROMA_PTH, ROMA_PTH_SHA256)
+    _verify_sha256(DINO_PTH, DINO_PTH_SHA256)
     torch.set_float32_matmul_precision("highest")
-    roma_sd = torch.load(ROMA_PTH, map_location="cpu", weights_only=False)
-    dino_sd = torch.load(DINO_PTH, map_location="cpu", weights_only=False)
+    roma_sd = torch.load(ROMA_PTH, map_location="cpu", weights_only=True)
+    dino_sd = torch.load(DINO_PTH, map_location="cpu", weights_only=True)
 
     im_a, im_b = make_pair(480, 640)
     print(f"PyTorch {torch.__version__} | CPU threads={torch.get_num_threads()} @ 640x480")

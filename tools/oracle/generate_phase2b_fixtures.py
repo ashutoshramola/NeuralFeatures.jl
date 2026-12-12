@@ -1,4 +1,3 @@
-import hashlib
 import sys
 import types
 import urllib.request
@@ -6,7 +5,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
+
+from _safetensors_io import load_verified_torch_checkpoint, save_deterministic_safetensors, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
 DL_DIR = ROOT / "test" / "fixtures" / "downloads"
@@ -15,14 +16,8 @@ REF_DIR = ROOT / "tools" / "oracle" / "lightglue_ref"
 LIGHTGLUE_COMMIT = "5a650c444718caffc2669dc0094cde908f42dd73"
 ALIKED_PY_URL = f"https://raw.githubusercontent.com/cvg/LightGlue/{LIGHTGLUE_COMMIT}/lightglue/aliked.py"
 ALIKED_PTH_URL = "https://github.com/Shiaoming/ALIKED/raw/main/models/aliked-n16.pth"
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
+ALIKED_PTH_SHA256 = "5be8704840ed662d9d8c561bf7279c222092674e7eb05fd0feab94899e9d82f2"
+LG_ALIKED_PTH_SHA256 = "d975e965b105311a6143194852297dff4f02aea5cc2e10cecfed966ca0e22503"
 
 
 def fetch(url: str, dest: Path) -> Path:
@@ -64,12 +59,12 @@ def export_clean_safetensors(name: str, state_dict: dict[str, torch.Tensor], out
             if t.is_floating_point():
                 t = t.float()
             clean[k] = t
-    save_file(clean, str(out_path), metadata={"lightglue_commit": LIGHTGLUE_COMMIT, "model": name})
+    digest = save_deterministic_safetensors(clean, out_path, metadata={"model": name, "lightglue_commit": LIGHTGLUE_COMMIT})
     st_check = load_file(str(out_path), device="cpu")
     assert set(st_check.keys()) == set(clean.keys())
     for k in clean:
         assert torch.equal(st_check[k], clean[k])
-    print(f"Exported {name} -> {out_path.name} ({len(clean)} tensors, sha256={sha256_file(out_path)})")
+    print(f"Exported {name} -> {out_path.name} ({len(clean)} tensors, sha256={digest})")
     for k in sorted(clean.keys()):
         print(f"  {k}: {tuple(clean[k].shape)} {clean[k].dtype}")
 
@@ -156,7 +151,7 @@ def build_aliked_n16(sd_path: Path):
     al.desc_head = SDDH(dim, K, M, gate=al.gate, conv2D=False, mask=False)
     al.dkd = DKD(radius=2, top_k=-1, scores_th=0.2, n_limit=4096)
 
-    sd = torch.load(sd_path, map_location="cpu", weights_only=True)
+    sd = load_verified_torch_checkpoint(sd_path, ALIKED_PTH_SHA256)
     al.load_state_dict(sd, strict=True)
     return al.eval()
 
@@ -175,7 +170,7 @@ def build_lg_aliked(sd_path: Path):
         width_confidence=0.99,
         filter_threshold=0.1,
     )
-    sd = torch.load(sd_path, map_location="cpu", weights_only=True)
+    sd = load_verified_torch_checkpoint(sd_path, LG_ALIKED_PTH_SHA256)
     for i in range(lg.conf.n_layers):
         sd = {k.replace(f"self_attn.{i}", f"transformers.{i}.self_attn"): v for k, v in sd.items()}
         sd = {k.replace(f"cross_attn.{i}", f"transformers.{i}.cross_attn"): v for k, v in sd.items()}
@@ -277,7 +272,7 @@ def main():
         fixtures["al_case3_scores"] = out3["keypoint_scores"][0].contiguous().float()
 
     golden_path = DL_DIR / "phase2b_golden.safetensors"
-    save_file(fixtures, str(golden_path), metadata={"torch_version": torch.__version__, "lightglue_commit": LIGHTGLUE_COMMIT})
+    save_deterministic_safetensors(fixtures, golden_path, metadata={"torch_version": torch.__version__, "lightglue_commit": LIGHTGLUE_COMMIT})
     print(f"Saved golden fixtures -> {golden_path} ({len(fixtures)} tensors)")
     print(
         f"Summary: al_case1={fixtures['al_case1_kpts_a'].shape[0]}, "

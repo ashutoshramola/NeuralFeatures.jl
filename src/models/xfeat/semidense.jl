@@ -60,6 +60,13 @@ function _xfeat_dense_single_scale(
 )::Tuple{Matrix{Float32},Matrix{Float32},Vector{Float32}}
     w_orig, h_orig, c, b = size(img_whcb)
     b == 1 || throw(ArgumentError("XFeatStar expects batch size 1, got $b"))
+    if top_k <= 0
+        return (
+            Matrix{Float32}(undef, 2, 0),
+            Matrix{Float32}(undef, 64, 0),
+            Vector{Float32}(undef, 0),
+        )
+    end
 
     scaled_img = if outer_scale == 1.0
         img_whcb
@@ -82,7 +89,7 @@ function _xfeat_dense_single_scale(
 
     w8, h8 = size(ws.feats_raw, 1), size(ws.feats_raw, 2)
     n_cells = w8 * h8
-    budget = top_k < 1 ? n_cells : min(n_cells, top_k)
+    budget = min(n_cells, top_k)
 
     # Flatten reliability in raster order (x fastest, y slower) matching PyTorch permute(0,2,3,1).reshape(B, -1)
     rel_flat = vec(view(ws.reliability, :, :, 1, 1))
@@ -110,6 +117,11 @@ function _xfeat_dense_single_scale(
     return kpts, descs, scales
 end
 
+@inline function _xfeat_multiscale_budgets(top_k::Int)::Tuple{Int,Int}
+    k1 = trunc(Int, top_k * 0.20)
+    return k1, top_k - k1
+end
+
 function _xfeat_dense_extract(
     weights::XFeatCPUWeights,
     img_whcb::Array{Float32,4},
@@ -119,8 +131,9 @@ function _xfeat_dense_extract(
     if !multiscale
         return _xfeat_dense_single_scale(weights, img_whcb, top_k, 1.0)
     end
-    k1 = trunc(Int, top_k * 0.20)
-    k2 = trunc(Int, top_k * 0.80)
+    k1, k2 = _xfeat_multiscale_budgets(top_k)
+    k1 == 0 && return _xfeat_dense_single_scale(weights, img_whcb, k2, 1.3)
+    k2 == 0 && return _xfeat_dense_single_scale(weights, img_whcb, k1, 0.6)
     kpts1, descs1, sc1 = _xfeat_dense_single_scale(weights, img_whcb, k1, 0.6)
     kpts2, descs2, sc2 = _xfeat_dense_single_scale(weights, img_whcb, k2, 1.3)
     return hcat(kpts1, kpts2), hcat(descs1, descs2), vcat(sc1, sc2)

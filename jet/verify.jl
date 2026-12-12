@@ -55,6 +55,16 @@ end
         lg = NeuralFeatures.LightGlue(:aliked)
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.FeaturePipeline(al, lg)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.FeaturePipeline(al, lg)
+
+        img_f32 = zeros(Float32, 32, 32)
+        it_hwc = NeuralFeatures.ImageTensor(zeros(Float32, 32, 32, 3), :HWC)
+        it_whcb = NeuralFeatures.ImageTensor(zeros(Float32, 32, 32, 3, 1), :WHCB)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32(img_f32)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32(img_f32)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32(it_hwc)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32(it_hwc)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32(it_whcb)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32(it_whcb)
     end
 
     @testset "CPU Operators JET Analysis" begin

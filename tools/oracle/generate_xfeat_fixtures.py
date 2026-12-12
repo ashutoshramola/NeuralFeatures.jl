@@ -1,5 +1,3 @@
-import hashlib
-import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -7,7 +5,9 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
+
+from _safetensors_io import load_verified_torch_checkpoint, save_deterministic_safetensors, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
 DL_DIR = ROOT / "test" / "fixtures" / "downloads"
@@ -27,14 +27,6 @@ REF_FILES = {
 }
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def fetch(url: str, dest: Path, expected_sha256: str | None = None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not dest.exists():
@@ -48,7 +40,7 @@ def fetch(url: str, dest: Path, expected_sha256: str | None = None) -> Path:
 
 
 def verify_checkpoints(pt_path: Path, st_path: Path) -> None:
-    pt_sd = torch.load(pt_path, map_location="cpu", weights_only=True)
+    pt_sd = load_verified_torch_checkpoint(pt_path, XFEAT_PT_SHA256)
     st_sd = load_file(str(st_path), device="cpu")
 
     pt_keys = set(pt_sd.keys())
@@ -219,9 +211,9 @@ def main():
         fixtures["case3_sp_kpts"] = sp3["keypoints"].contiguous().float()
 
     out_path = DL_DIR / "xfeat_golden.safetensors"
-    save_file(
+    save_deterministic_safetensors(
         fixtures,
-        str(out_path),
+        out_path,
         metadata={"torch_version": torch.__version__, "verlab_commit": VERLAB_COMMIT},
     )
     print(f"Saved golden fixtures -> {out_path} ({len(fixtures)} tensors)")

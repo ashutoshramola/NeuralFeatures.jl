@@ -1,4 +1,3 @@
-import hashlib
 import importlib.util
 import sys
 import types
@@ -7,7 +6,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
+
+from _safetensors_io import load_verified_torch_checkpoint, save_deterministic_safetensors
 
 ROOT = Path(__file__).resolve().parents[2]
 DL_DIR = ROOT / "test" / "fixtures" / "downloads"
@@ -17,14 +18,7 @@ VERLAB_DIR = ROOT / "tools" / "oracle" / "verlab_ref"
 ROMA_COMMIT = "77f8d68803526dcddfd9b7a46bc76125bdc25f15"
 TINY_PY_URL = f"https://raw.githubusercontent.com/Parskatt/RoMa/{ROMA_COMMIT}/romatch/models/tiny.py"
 TINY_PTH_URL = "https://github.com/Parskatt/storage/releases/download/roma/tiny_roma_v1_outdoor.pth"
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
+TINY_PTH_SHA256 = "3e2ac3481f754243eb3f5c8ea0358667561f1ce139c3edd03d7d21927ffba30c"
 
 
 def fetch(url: str, dest: Path) -> Path:
@@ -71,12 +65,12 @@ def export_clean_safetensors(name: str, state_dict: dict[str, torch.Tensor], out
             if t.is_floating_point():
                 t = t.float()
             clean[k] = t
-    save_file(clean, str(out_path), metadata={"roma_commit": ROMA_COMMIT, "model": name})
+    digest = save_deterministic_safetensors(clean, out_path, metadata={"roma_commit": ROMA_COMMIT, "model": name})
     st_check = load_file(str(out_path), device="cpu")
     assert set(st_check.keys()) == set(clean.keys())
     for k in clean:
         assert torch.equal(st_check[k], clean[k])
-    print(f"Exported {name} -> {out_path.name} ({len(clean)} tensors, sha256={sha256_file(out_path)})")
+    print(f"Exported {name} -> {out_path.name} ({len(clean)} tensors, sha256={digest})")
 
 
 def make_synthetic_image(h: int, w: int, seed: int) -> torch.Tensor:
@@ -164,8 +158,8 @@ def main() -> None:
     tiny_mod = load_tiny_module(tiny_py)
 
     pth_path = fetch(TINY_PTH_URL, DL_DIR / "tiny_roma_v1_outdoor.pth")
-    print(f"Source pth sha256 = {sha256_file(pth_path)}")
-    sd = torch.load(pth_path, map_location="cpu", weights_only=False)
+    sd = load_verified_torch_checkpoint(pth_path, TINY_PTH_SHA256)
+    print(f"Verified source pth sha256 = {TINY_PTH_SHA256}")
     print(f"Loaded {len(sd)} tensors; sample keys = {sorted(sd.keys())[:8]}")
 
     xfeat = load_xfeat_module()
@@ -201,8 +195,8 @@ def main() -> None:
     run_case(model_exact, "tiny_case3", img1_a, img1_b, golden, details=True)
 
     golden_path = DL_DIR / "phase3b_golden.safetensors"
-    save_file(golden, str(golden_path), metadata={"roma_commit": ROMA_COMMIT})
-    print(f"Saved {golden_path.name} ({len(golden)} tensors, sha256={sha256_file(golden_path)})")
+    golden_sha = save_deterministic_safetensors(golden, golden_path, metadata={"roma_commit": ROMA_COMMIT})
+    print(f"Saved {golden_path.name} ({len(golden)} tensors, sha256={golden_sha})")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import hashlib
 import statistics
 import sys
 import time
@@ -9,6 +10,24 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 REF_DIR = ROOT / "tools" / "oracle" / "lightglue_ref"
 DL_DIR = ROOT / "test" / "fixtures" / "downloads"
+CHECKPOINT_SHA256 = {
+    "superpoint_v1.pth": "52b6708629640ca883673b5d5c097c4ddad37d8048b33f09c8ca0d69db12c40e",
+    "aliked-n16.pth": "5be8704840ed662d9d8c561bf7279c222092674e7eb05fd0feab94899e9d82f2",
+    "superpoint_lightglue.pth": "6ff7040d0a497fc6639337946d7538dae07428c18f77a067a0b5a960e7cc551a",
+    "aliked_lightglue.pth": "d975e965b105311a6143194852297dff4f02aea5cc2e10cecfed966ca0e22503",
+}
+
+
+def _load_verified_checkpoint(path: Path):
+    expected = CHECKPOINT_SHA256[path.name]
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    actual = h.hexdigest()
+    if actual != expected:
+        raise ValueError(f"SHA-256 mismatch for {path}: expected {expected}, got {actual}")
+    return torch.load(path, map_location="cpu", weights_only=True)
 
 
 def install_shims() -> None:
@@ -65,7 +84,7 @@ def load_models():
     sp.convPb = torch.nn.Conv2d(c5, 65, kernel_size=1, stride=1, padding=0)
     sp.convDa = torch.nn.Conv2d(c4, c5, kernel_size=3, stride=1, padding=1)
     sp.convDb = torch.nn.Conv2d(c5, 256, kernel_size=1, stride=1, padding=0)
-    sp.load_state_dict(torch.load(DL_DIR / "superpoint_v1.pth", map_location="cpu", weights_only=True))
+    sp.load_state_dict(_load_verified_checkpoint(DL_DIR / "superpoint_v1.pth"))
     sp.eval()
 
     al = ALIKED.__new__(ALIKED)
@@ -99,7 +118,7 @@ def load_models():
     )
     al.desc_head = SDDH(dim, K, M, gate=al.gate, conv2D=False, mask=False)
     al.dkd = DKD(radius=2, top_k=-1, scores_th=0.2, n_limit=4096)
-    al.load_state_dict(torch.load(DL_DIR / "aliked-n16.pth", map_location="cpu", weights_only=True))
+    al.load_state_dict(_load_verified_checkpoint(DL_DIR / "aliked-n16.pth"))
     al.eval()
 
     def build_lg(feat: str, p: Path):
@@ -114,7 +133,7 @@ def load_models():
             width_confidence=0.99,
             filter_threshold=0.1,
         )
-        sd = torch.load(p, map_location="cpu", weights_only=True)
+        sd = _load_verified_checkpoint(p)
         for i in range(lg.conf.n_layers):
             sd = {k.replace(f"self_attn.{i}", f"transformers.{i}.self_attn"): v for k, v in sd.items()}
             sd = {k.replace(f"cross_attn.{i}", f"transformers.{i}.cross_attn"): v for k, v in sd.items()}

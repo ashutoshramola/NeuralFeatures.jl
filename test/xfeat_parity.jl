@@ -1,3 +1,13 @@
+if !@isdefined(_XFeatZeroBasedMat)
+    struct _XFeatZeroBasedMat{T,A<:AbstractMatrix{T}} <: AbstractMatrix{T}
+        parent::A
+    end
+    Base.size(m::_XFeatZeroBasedMat) = size(m.parent)
+    Base.axes(m::_XFeatZeroBasedMat) = (0:(size(m.parent, 1) - 1), 0:(size(m.parent, 2) - 1))
+    Base.IndexStyle(::Type{<:_XFeatZeroBasedMat}) = IndexCartesian()
+    Base.@propagate_inbounds Base.getindex(m::_XFeatZeroBasedMat, i::Int, j::Int) = m.parent[i + 1, j + 1]
+end
+
 @testset "XFeat & XFeat* PyTorch Oracle Parity" begin
     dl_dir = joinpath(@__DIR__, "fixtures", "downloads")
     ckpt_path = joinpath(dl_dir, "xfeat.safetensors")
@@ -103,6 +113,32 @@
             @test size(fa.descriptors) == (64, 0)
             m = match_features(NeuralFeatures.MutualNearestNeighbors(), fa, fa)
             @test isempty(m.indices_a) && isempty(m.indices_b) && isempty(m.scores)
+        end
+
+        @testset "v0.1.1 XFeatStar top_k & Offset-Array Extract" begin
+            tex_a = Float32[
+                0.5f0 + 0.45f0 * sin(0.25f0 * r) * cos(0.30f0 * c)
+                for r in 1:128, c in 1:160
+            ]
+            tex_b = circshift(tex_a, (2, 3))
+
+            for ms in (true, false), k in (1, 2, 4, 5)
+                pstar = prepare(NeuralFeatures.XFeatStar(; top_k=k, multiscale=ms); context=ctx, checkpoint_path=ckpt_path)
+                enc = NeuralFeatures.encode_image(pstar, tex_a)
+                @test size(enc.data.keypoints, 2) <= k
+                @test size(enc.data.descriptors, 2) <= k
+                @test length(enc.data.scales) <= k
+                res = match_images(pstar, tex_a, tex_b)
+                @test length(res.scores) <= k
+                @test size(res.keypoints_a, 2) <= k
+                @test size(res.keypoints_b, 2) <= k
+            end
+
+            f_plain = extract(xf, tex_a)
+            f_zero = extract(xf, _XFeatZeroBasedMat(tex_a))
+            @test f_zero.keypoints == f_plain.keypoints
+            @test f_zero.descriptors == f_plain.descriptors
+            @test f_zero.scores == f_plain.scores
         end
 
         sf = nothing

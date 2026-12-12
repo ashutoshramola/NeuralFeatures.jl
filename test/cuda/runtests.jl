@@ -941,6 +941,27 @@ end
         GC.gc(true); CUDA.reclaim()
         if isfile(paths.xfeat)
             _cuda_phase5_feature_cascade(paths, ctx, a, b)
+            tex_a = Float32[
+                0.5f0 + 0.45f0 * sin(0.25f0 * r) * cos(0.30f0 * c)
+                for r in 1:128, c in 1:160
+            ]
+            tex_b = circshift(tex_a, (2, 3))
+            @testset "v0.1.1 CUDA XFeatStar top_k" begin
+                for ms in (true, false), k in (1, 2, 4, 5)
+                    pstar = NeuralFeatures.prepare(
+                        NeuralFeatures.XFeatStar(; top_k=k, multiscale=ms);
+                        context=ctx, checkpoint_path=paths.xfeat,
+                    )
+                    enc = NeuralFeatures.encode_image(pstar, tex_a)
+                    @test size(enc.data.keypoints, 2) <= k
+                    @test size(enc.data.descriptors, 2) <= k
+                    @test length(enc.data.scales) <= k
+                    res = NeuralFeatures.match_images(pstar, tex_a, tex_b)
+                    @test length(res.scores) <= k
+                    @test size(res.keypoints_a, 2) <= k
+                    @test size(res.keypoints_b, 2) <= k
+                end
+            end
             GC.gc(true); CUDA.reclaim()
         end
     end

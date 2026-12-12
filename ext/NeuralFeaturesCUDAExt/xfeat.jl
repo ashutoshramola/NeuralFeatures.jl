@@ -682,6 +682,13 @@ function _xfeat_cuda_dense_single_scale(
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     w_orig, h_orig, c, b = size(img_gpu)
     b == 1 || throw(ArgumentError("XFeatStar expects batch size 1, got $b"))
+    if top_k <= 0
+        return (
+            CUDA.CuMatrix{Float32}(undef, 2, 0),
+            CUDA.CuMatrix{Float32}(undef, 64, 0),
+            CUDA.CuVector{Float32}(undef, 0),
+        )
+    end
 
     scaled_img = if outer_scale == 1.0
         img_gpu
@@ -710,7 +717,7 @@ function _xfeat_cuda_dense_single_scale(
 
     w8, h8 = size(ws.feats_raw_f32, 1), size(ws.feats_raw_f32, 2)
     n_cells = w8 * h8
-    budget = top_k < 1 ? n_cells : min(n_cells, top_k)
+    budget = min(n_cells, top_k)
 
     rel_flat = vec(view(ws.reliability_f32, :, :, 1, 1))
     order = cuda_topk_desc(rel_flat, budget)
@@ -842,8 +849,9 @@ function _xfeat_extract_dense_cuda(matcher, input)
     ctx = matcher.context
     img = input isa CUDA.CuArray{Float32,4} ? input : CUDA.CuArray(input)
     if matcher.spec.multiscale
-        k1 = trunc(Int, matcher.spec.top_k * 0.20)
-        k2 = trunc(Int, matcher.spec.top_k * 0.80)
+        k1, k2 = NeuralFeatures._xfeat_multiscale_budgets(matcher.spec.top_k)
+        k1 == 0 && return _xfeat_cuda_dense_single_scale(weights, ctx, img, k2, 1.3)
+        k2 == 0 && return _xfeat_cuda_dense_single_scale(weights, ctx, img, k1, 0.6)
         kpts1, descs1, scales1 = _xfeat_cuda_dense_single_scale(weights, ctx, img, k1, 0.6)
         kpts2, descs2, scales2 = _xfeat_cuda_dense_single_scale(weights, ctx, img, k2, 1.3)
         return hcat(kpts1, kpts2), hcat(descs1, descs2), vcat(scales1, scales2)

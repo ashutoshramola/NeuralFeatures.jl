@@ -1,4 +1,3 @@
-import hashlib
 import math
 import sys
 import types
@@ -6,20 +5,15 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
+
+from _safetensors_io import load_verified_torch_checkpoint, save_deterministic_safetensors, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
 DL_DIR = ROOT / "test" / "fixtures" / "downloads"
 REF_DIR = ROOT / "tools" / "oracle" / "loftr_ref"
 LOFTR_COMMIT = "df7ca80f917334b94cfbe32cc2901e09a80e70a8"
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
+LOFTR_CKPT_SHA256 = "21f5bec5968178e8bc8b7633441836fe5de4f47d861dd2cd7dc38e271b0479ec"
 
 
 def install_shims() -> None:
@@ -91,12 +85,12 @@ def export_clean_safetensors(name: str, state_dict: dict[str, torch.Tensor], out
             if t.is_floating_point():
                 t = t.float()
             clean[k] = t
-    save_file(clean, str(out_path), metadata={"loftr_commit": LOFTR_COMMIT, "model": name})
+    digest = save_deterministic_safetensors(clean, out_path, metadata={"loftr_commit": LOFTR_COMMIT, "model": name})
     st_check = load_file(str(out_path), device="cpu")
     assert set(st_check.keys()) == set(clean.keys())
     for k in clean:
         assert torch.equal(st_check[k], clean[k])
-    print(f"Exported {name} -> {out_path.name} ({len(clean)} tensors, sha256={sha256_file(out_path)})")
+    print(f"Exported {name} -> {out_path.name} ({len(clean)} tensors, sha256={digest})")
 
 
 def to_whcb(t: torch.Tensor) -> torch.Tensor:
@@ -197,9 +191,8 @@ def main() -> None:
 
     ckpt_path = DL_DIR / "loftr_outdoor.ckpt"
     assert ckpt_path.exists(), f"Missing {ckpt_path}"
-    print(f"Source ckpt sha256 = {sha256_file(ckpt_path)}")
-
-    raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    raw = load_verified_torch_checkpoint(ckpt_path, LOFTR_CKPT_SHA256)
+    print(f"Verified source ckpt sha256 = {LOFTR_CKPT_SHA256}")
     sd = raw.get("state_dict", raw)
     # Strip any 'matcher.' prefix identically to LoFTR.load_state_dict
     clean_sd = {(k[8:] if k.startswith("matcher.") else k): v for k, v in sd.items()}
@@ -230,8 +223,8 @@ def main() -> None:
     run_case(model, "loftr_case3", flat_a, flat_b, golden)
 
     golden_path = DL_DIR / "phase3a_golden.safetensors"
-    save_file(golden, str(golden_path), metadata={"loftr_commit": LOFTR_COMMIT})
-    print(f"Saved {golden_path.name} ({len(golden)} tensors, sha256={sha256_file(golden_path)})")
+    golden_sha = save_deterministic_safetensors(golden, golden_path, metadata={"loftr_commit": LOFTR_COMMIT})
+    print(f"Saved {golden_path.name} ({len(golden)} tensors, sha256={golden_sha})")
 
 
 if __name__ == "__main__":

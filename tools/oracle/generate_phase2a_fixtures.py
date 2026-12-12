@@ -1,4 +1,3 @@
-import hashlib
 import sys
 import types
 import urllib.request
@@ -7,7 +6,9 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
+
+from _safetensors_io import load_verified_torch_checkpoint, save_deterministic_safetensors, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
 DL_DIR = ROOT / "test" / "fixtures" / "downloads"
@@ -23,6 +24,18 @@ WEIGHT_URLS = {
     "lightglue_aliked": f"{RELEASE_BASE}/aliked_lightglue.pth",
 }
 
+WEIGHT_SHA256 = {
+    "superpoint": "52b6708629640ca883673b5d5c097c4ddad37d8048b33f09c8ca0d69db12c40e",
+    "lightglue_superpoint": "6ff7040d0a497fc6639337946d7538dae07428c18f77a067a0b5a960e7cc551a",
+    "lightglue_aliked": "d975e965b105311a6143194852297dff4f02aea5cc2e10cecfed966ca0e22503",
+}
+
+METADATA_KEY_ORDERS = {
+    "superpoint": ("model", "lightglue_commit"),
+    "lightglue_aliked": ("model", "lightglue_commit"),
+    "lightglue_superpoint": ("lightglue_commit", "model"),
+}
+
 REF_FILES = {
     "lightglue/superpoint.py": f"{BASE_RAW_URL}/lightglue/superpoint.py",
     "lightglue/lightglue.py": f"{BASE_RAW_URL}/lightglue/lightglue.py",
@@ -30,14 +43,6 @@ REF_FILES = {
     "LICENSE": f"{BASE_RAW_URL}/LICENSE",
     "README.md": f"{BASE_RAW_URL}/README.md",
 }
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def fetch(url: str, dest: Path) -> Path:
@@ -73,12 +78,15 @@ def export_clean_safetensors(name: str, state_dict: dict[str, torch.Tensor], out
             if t.is_floating_point():
                 t = t.float()
             clean[k] = t
-    save_file(clean, str(out_path), metadata={"lightglue_commit": LIGHTGLUE_COMMIT, "model": name})
+    meta_vals = {"model": name, "lightglue_commit": LIGHTGLUE_COMMIT}
+    key_order = METADATA_KEY_ORDERS.get(name, ("model", "lightglue_commit"))
+    metadata = {k: meta_vals[k] for k in key_order}
+    digest = save_deterministic_safetensors(clean, out_path, metadata=metadata)
     st_check = load_file(str(out_path), device="cpu")
     assert set(st_check.keys()) == set(clean.keys())
     for k in clean:
         assert torch.equal(st_check[k], clean[k])
-    print(f"Exported {name} -> {out_path.name} ({len(clean)} tensors, sha256={sha256_file(out_path)})")
+    print(f"Exported {name} -> {out_path.name} ({len(clean)} tensors, sha256={digest})")
     for k in sorted(clean.keys()):
         print(f"  {k}: {tuple(clean[k].shape)} {clean[k].dtype}")
 
@@ -253,7 +261,7 @@ def main():
         print(f"Source {tag} sha256 = {sha256_file(p)}")
 
     # Build models loading local downloaded weights instead of triggering hub download again
-    sp_sd = torch.load(sp_pth, map_location="cpu", weights_only=True)
+    sp_sd = load_verified_torch_checkpoint(sp_pth, WEIGHT_SHA256["superpoint"])
     sp = SuperPoint.__new__(SuperPoint)
     torch.nn.Module.__init__(sp)
     sp.conf = types.SimpleNamespace(
@@ -282,7 +290,7 @@ def main():
     sp.load_state_dict(sp_sd, strict=True)
     sp.eval()
 
-    def build_lg(features: str, sd_path: Path, depth_conf: float, width_conf: float):
+    def build_lg(features: str, sd_path: Path, expected_sha256: str, depth_conf: float, width_conf: float):
         lg = LightGlue(
             features=None,
             input_dim=256 if features == "superpoint" else 128,
@@ -294,7 +302,7 @@ def main():
             width_confidence=width_conf,
             filter_threshold=0.1,
         )
-        sd = torch.load(sd_path, map_location="cpu", weights_only=True)
+        sd = load_verified_torch_checkpoint(sd_path, expected_sha256)
         for i in range(lg.conf.n_layers):
             sd = {k.replace(f"self_attn.{i}", f"transformers.{i}.self_attn"): v for k, v in sd.items()}
             sd = {k.replace(f"cross_attn.{i}", f"transformers.{i}.cross_attn"): v for k, v in sd.items()}
@@ -302,10 +310,10 @@ def main():
         print(f"LightGlue({features}) loaded: missing={missing}, unexpected={unexpected}")
         return lg.eval()
 
-    lg_sp_full = build_lg("superpoint", lg_sp_pth, -1.0, -1.0)
-    lg_sp_adapt = build_lg("superpoint", lg_sp_pth, 0.95, 0.99)
-    lg_al_full = build_lg("aliked", lg_al_pth, -1.0, -1.0)
-    lg_al_adapt = build_lg("aliked", lg_al_pth, 0.95, 0.99)
+    lg_sp_full = build_lg("superpoint", lg_sp_pth, WEIGHT_SHA256["lightglue_superpoint"], -1.0, -1.0)
+    lg_sp_adapt = build_lg("superpoint", lg_sp_pth, WEIGHT_SHA256["lightglue_superpoint"], 0.95, 0.99)
+    lg_al_full = build_lg("aliked", lg_al_pth, WEIGHT_SHA256["lightglue_aliked"], -1.0, -1.0)
+    lg_al_adapt = build_lg("aliked", lg_al_pth, WEIGHT_SHA256["lightglue_aliked"], 0.95, 0.99)
 
     export_clean_safetensors("superpoint", sp.state_dict(), DL_DIR / "superpoint.safetensors")
     export_clean_safetensors("lightglue_superpoint", lg_sp_full.state_dict(), DL_DIR / "lightglue_superpoint.safetensors")
@@ -386,7 +394,7 @@ def main():
         fixtures["lg_al_adapt_scores"] = out_al_adapt["scores"][0].contiguous().float()
 
     golden_path = DL_DIR / "phase2a_golden.safetensors"
-    save_file(fixtures, str(golden_path), metadata={"torch_version": torch.__version__, "lightglue_commit": LIGHTGLUE_COMMIT})
+    save_deterministic_safetensors(fixtures, golden_path, metadata={"torch_version": torch.__version__, "lightglue_commit": LIGHTGLUE_COMMIT})
     print(f"Saved golden fixtures -> {golden_path} ({len(fixtures)} tensors)")
     print(
         f"Summary: sp1_kpts={fixtures['sp_case1_kpts_a'].shape[0]}, "

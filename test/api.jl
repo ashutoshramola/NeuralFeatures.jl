@@ -4,6 +4,17 @@ using Test
 
 const NF = NeuralFeatures
 
+if !@isdefined(_ZeroBasedArray)
+    struct _ZeroBasedArray{T,N,A<:AbstractArray{T,N}} <: AbstractArray{T,N}
+        parent::A
+    end
+    Base.size(a::_ZeroBasedArray) = size(a.parent)
+    Base.axes(a::_ZeroBasedArray{T,N}) where {T,N} = ntuple(d -> 0:(size(a.parent, d) - 1), N)
+    Base.IndexStyle(::Type{<:_ZeroBasedArray}) = IndexCartesian()
+    Base.@propagate_inbounds Base.getindex(a::_ZeroBasedArray{T,N}, I::Vararg{Int,N}) where {T,N} =
+        a.parent[(I .+ 1)...]
+end
+
 @testset "Public API & Contracts" begin
     @testset "Backends & Precision" begin
         ctx_default = NF.InferenceContext()
@@ -74,6 +85,28 @@ const NF = NeuralFeatures
         @test trgb.layout === :HWC
         @test size(trgb.data) == (8, 10, 3)
         @test trgb.data[1, 1, 1] < trgb.data[1, 1, 2] < trgb.data[1, 1, 3]
+
+        zmat_raw = Float32[(i + 2 * j) / 100 for i in 1:8, j in 1:10]
+        zmat = _ZeroBasedArray(zmat_raw)
+        @test NF._to_whcb_f32(zmat) == NF._to_whcb_f32(zmat_raw)
+
+        for (layout, dims) in (
+            (:HW, (8, 10)),
+            (:HWC, (8, 10, 3)),
+            (:CHW, (3, 8, 10)),
+            (:WHC, (10, 8, 3)),
+            (:WHCB, (10, 8, 3, 2)),
+            (:NCHW, (2, 3, 8, 10)),
+        )
+            raw = reshape(Float32.(1:prod(dims)) ./ prod(dims), dims...)
+            zarr = _ZeroBasedArray(raw)
+            @test NF._to_whcb_f32(NF.ImageTensor(zarr, layout)) == NF._to_whcb_f32(NF.ImageTensor(raw, layout))
+        end
+
+        zgray = _ZeroBasedArray(fill(ImageCore.Gray{ImageCore.N0f8}(0.3), 8, 10))
+        @test NF._to_whcb_f32(NF.ImageTensor(zgray)) == NF._to_whcb_f32(NF.ImageTensor(zgray.parent))
+        zrgb = _ZeroBasedArray(img_rgb)
+        @test NF._to_whcb_f32(NF.ImageTensor(zrgb)) == NF._to_whcb_f32(NF.ImageTensor(img_rgb))
     end
 
     @testset "Checkpoint Registry & Resolve" begin

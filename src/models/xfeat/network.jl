@@ -4,8 +4,8 @@
 function _to_whcb_f32(img::AbstractMatrix{<:Real})::Array{Float32,4}
     h, w = size(img)
     out = Array{Float32,4}(undef, w, h, 1, 1)
-    @inbounds for y in 1:h, x in 1:w
-        out[x, y, 1, 1] = _img_f32(img[y, x])
+    @inbounds for (y, ay) in enumerate(axes(img, 1)), (x, ax) in enumerate(axes(img, 2))
+        out[x, y, 1, 1] = _img_f32(img[ay, ax])
     end
     return out
 end
@@ -14,43 +14,55 @@ function _to_whcb_f32_convert(data::AbstractArray, layout::Symbol)::Array{Float3
     if layout === :HW
         h, w = size(data)
         out = Array{Float32,4}(undef, w, h, 1, 1)
-        @inbounds for y in 1:h, x in 1:w
-            out[x, y, 1, 1] = _img_f32(data[y, x])
+        @inbounds for (y, ay) in enumerate(axes(data, 1)), (x, ax) in enumerate(axes(data, 2))
+            out[x, y, 1, 1] = _img_f32(data[ay, ax])
         end
         return out
     elseif layout === :HWC
         h, w, c = size(data)
         out = Array{Float32,4}(undef, w, h, c, 1)
-        @inbounds for ci in 1:c, y in 1:h, x in 1:w
-            out[x, y, ci, 1] = _img_f32(data[y, x, ci])
+        @inbounds for (ci, ac) in enumerate(axes(data, 3)),
+            (y, ay) in enumerate(axes(data, 1)),
+            (x, ax) in enumerate(axes(data, 2))
+            out[x, y, ci, 1] = _img_f32(data[ay, ax, ac])
         end
         return out
     elseif layout === :CHW
         c, h, w = size(data)
         out = Array{Float32,4}(undef, w, h, c, 1)
-        @inbounds for ci in 1:c, y in 1:h, x in 1:w
-            out[x, y, ci, 1] = _img_f32(data[ci, y, x])
+        @inbounds for (ci, ac) in enumerate(axes(data, 1)),
+            (y, ay) in enumerate(axes(data, 2)),
+            (x, ax) in enumerate(axes(data, 3))
+            out[x, y, ci, 1] = _img_f32(data[ac, ay, ax])
         end
         return out
     elseif layout === :WHC
         w, h, c = size(data)
         out = Array{Float32,4}(undef, w, h, c, 1)
-        @inbounds for ci in 1:c, y in 1:h, x in 1:w
-            out[x, y, ci, 1] = _img_f32(data[x, y, ci])
+        @inbounds for (ci, ac) in enumerate(axes(data, 3)),
+            (y, ay) in enumerate(axes(data, 2)),
+            (x, ax) in enumerate(axes(data, 1))
+            out[x, y, ci, 1] = _img_f32(data[ax, ay, ac])
         end
         return out
     elseif layout === :WHCB
         w, h, c, b = size(data)
         out = Array{Float32,4}(undef, w, h, c, b)
-        @inbounds for i in eachindex(out, data)
-            out[i] = _img_f32(data[i])
+        @inbounds for (bi, ab) in enumerate(axes(data, 4)),
+            (ci, ac) in enumerate(axes(data, 3)),
+            (y, ay) in enumerate(axes(data, 2)),
+            (x, ax) in enumerate(axes(data, 1))
+            out[x, y, ci, bi] = _img_f32(data[ax, ay, ac, ab])
         end
         return out
     else # :NCHW
         b, c, h, w = size(data)
         out = Array{Float32,4}(undef, w, h, c, b)
-        @inbounds for bi in 1:b, ci in 1:c, y in 1:h, x in 1:w
-            out[x, y, ci, bi] = _img_f32(data[bi, ci, y, x])
+        @inbounds for (bi, ab) in enumerate(axes(data, 1)),
+            (ci, ac) in enumerate(axes(data, 2)),
+            (y, ay) in enumerate(axes(data, 3)),
+            (x, ax) in enumerate(axes(data, 4))
+            out[x, y, ci, bi] = _img_f32(data[ab, ac, ay, ax])
         end
         return out
     end
