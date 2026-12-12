@@ -17,8 +17,7 @@ end
     golden_path = joinpath(dl_dir, "phase2a_golden.safetensors")
 
     if !(isfile(sp_ckpt) && isfile(lg_sp_ckpt) && isfile(golden_path))
-        @info "Skipping Phase 2A SuperPoint & FeaturePipeline parity tests (downloaded fixtures not present in $dl_dir)"
-        @test true
+        _record_skip!("Phase 2A SuperPoint & FeaturePipeline parity", "downloaded fixtures not present in $dl_dir")
     else
         st = NeuralFeatures.SafeTensors
         sf = _sp_test_golden(golden_path)

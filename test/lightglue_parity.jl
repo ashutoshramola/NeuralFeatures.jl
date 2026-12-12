@@ -255,7 +255,7 @@ end
                     end
                 end
             else
-                @test_skip isfile(golden) && isfile(checkpoint)
+                _record_skip!("LightGlue CPU checkpoint parity ($key)", "downloaded fixtures not present in $root")
             end
         end
     end

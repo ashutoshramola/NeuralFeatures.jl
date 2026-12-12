@@ -30,7 +30,7 @@ All commercial / permissively licensed checkpoints are hosted lazily via [`Artif
 | TinyRoMa Outdoor | `:tiny_roma` | Yes | Dense warp | MIT |
 | RoMa Outdoor | `:roma_outdoor` | Yes | Dense warp with DINOv2 and VGG19-BN | MIT; includes Apache-2.0 DINOv2 weights |
 
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the documentation under [`docs/`](docs/architecture.md) ([architecture](docs/architecture.md), [coordinates](docs/coordinates.md), [checkpoints](docs/checkpoints.md)).
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the documentation under [`docs/`](docs/architecture.md) ([architecture](docs/architecture.md), [coordinates](docs/coordinates.md), [checkpoints](docs/checkpoints.md), [benchmarks](docs/benchmarks.md)).
 
 ## Quick start
 

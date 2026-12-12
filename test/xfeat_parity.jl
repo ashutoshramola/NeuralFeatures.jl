@@ -14,8 +14,7 @@ end
     golden_path = joinpath(dl_dir, "xfeat_golden.safetensors")
 
     if !(isfile(ckpt_path) && isfile(golden_path))
-        @info "Skipping PyTorch XFeat oracle parity tests (downloaded fixtures not present in $dl_dir)"
-        @test true
+        _record_skip!("PyTorch XFeat oracle parity", "downloaded fixtures not present in $dl_dir")
     else
         st = NeuralFeatures.SafeTensors
         sf = st.load_safetensors(golden_path)
@@ -139,6 +138,46 @@ end
             @test f_zero.keypoints == f_plain.keypoints
             @test f_zero.descriptors == f_plain.descriptors
             @test f_zero.scores == f_plain.scores
+        end
+
+        @testset "v0.2.0 XFeatStarWorkspace Reuse & Lease" begin
+            tex_a = Float32[
+                0.5f0 + 0.45f0 * sin(0.25f0 * r) * cos(0.30f0 * c)
+                for r in 1:128, c in 1:160
+            ]
+            tex_b = circshift(tex_a, (2, 3))
+            rgb_a = NeuralFeatures.ImageTensor(repeat(tex_a, 1, 1, 3), :HWC)
+            rgb_b = NeuralFeatures.ImageTensor(repeat(tex_b, 1, 1, 3), :HWC)
+
+            _alloc_plain(m, ia, ib) = (match_images(m, ia, ib); @allocated match_images(m, ia, ib))
+            _alloc_ws(ws, m, ia, ib) = (NeuralFeatures.match_images!(ws, m, ia, ib); @allocated NeuralFeatures.match_images!(ws, m, ia, ib))
+
+            for ms in (true, false)
+                m = prepare(NeuralFeatures.XFeatStar(; top_k=512, multiscale=ms); context=ctx, checkpoint_path=ckpt_path)
+                ws = NeuralFeatures.workspace(m; height=128, width=160)
+
+                ref_gray = match_images(m, tex_a, tex_b)
+                got_gray = NeuralFeatures.match_images!(ws, m, tex_a, tex_b)
+                @test got_gray.keypoints_a == ref_gray.keypoints_a
+                @test got_gray.keypoints_b == ref_gray.keypoints_b
+                @test got_gray.scores == ref_gray.scores
+
+                ref_rgb = match_images(m, rgb_a, rgb_b)
+                got_rgb = NeuralFeatures.match_images!(ws, m, rgb_a, rgb_b)
+                @test got_rgb.keypoints_a == ref_rgb.keypoints_a
+                @test got_rgb.keypoints_b == ref_rgb.keypoints_b
+                @test got_rgb.scores == ref_rgb.scores
+
+                @test_throws ErrorException NeuralFeatures._with_xfeatstar_lease(ws) do _
+                    NeuralFeatures.match_images!(ws, m, tex_a, tex_b)
+                end
+
+                alloc_plain = _alloc_plain(m, tex_a, tex_b)
+                alloc_ws = _alloc_ws(ws, m, tex_a, tex_b)
+                expected_payload = sizeof(ref_gray.keypoints_a) + sizeof(ref_gray.keypoints_b) + sizeof(ref_gray.scores)
+                @test alloc_ws < alloc_plain ÷ 10
+                @test alloc_ws <= expected_payload + 262_144
+            end
         end
 
         sf = nothing

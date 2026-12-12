@@ -22,6 +22,7 @@ using NeuralFeatures
         end
     end
 
+    include("test_helpers.jl")
     include("api.jl")
     include("workspace.jl")
     include("safetensors.jl")
@@ -40,4 +41,6 @@ using NeuralFeatures
     include("geometry.jl")
     include("adaptive_pipeline.jl")
     include("phase5_features.jl")
+    include("checkpoint_inference.jl")
+    _report_skipped_suites()
 end

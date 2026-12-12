@@ -4,8 +4,7 @@
     golden_path = joinpath(dl_dir, "phase3a_golden.safetensors")
 
     if !(isfile(loftr_ckpt) && isfile(golden_path))
-        @info "Skipping Phase 3A LoFTR parity tests (downloaded fixtures not present in $dl_dir)"
-        @test true
+        _record_skip!("Phase 3A LoFTR parity", "downloaded fixtures not present in $dl_dir")
     else
         st = NeuralFeatures.SafeTensors
         sf = st.load_safetensors(golden_path)

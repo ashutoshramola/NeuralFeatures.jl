@@ -49,7 +49,7 @@ function _cuda_linear_epilogue!(out, bias, relu::Bool)
     return nothing
 end
 
-function cuda_linear!(out::CUDA.CuMatrix{Float32}, x::CUDA.CuMatrix{Float32},
+function cuda_linear!(out::CUDA.DenseCuMatrix{Float32}, x::CUDA.DenseCuMatrix{Float32},
                       w::CUDA.CuMatrix{Float32}, b::Union{Nothing,CUDA.CuVector{Float32}};
                       relu::Bool=false, pedantic::Bool=true)
     Dout, Din = size(w)

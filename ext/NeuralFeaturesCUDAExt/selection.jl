@@ -281,7 +281,7 @@ function _cuda_mnn_scatter_kernel!(idx_a, idx_b, scores, mask, offsets, max_a, a
     return nothing
 end
 
-function cuda_mnn_striped(desc_a::CUDA.CuMatrix{Float32}, desc_b::CUDA.CuMatrix{Float32};
+function cuda_mnn_striped(desc_a::CUDA.DenseCuMatrix{Float32}, desc_b::CUDA.DenseCuMatrix{Float32};
                           min_score::Float32=-1.0f0, stripe_b::Int=256)
     D, M = size(desc_a)
     Db, N = size(desc_b)

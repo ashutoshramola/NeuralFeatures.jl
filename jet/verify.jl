@@ -82,6 +82,15 @@ end
         fb_sp = NeuralFeatures.Features(NeuralFeatures.SuperPointDescriptor(), zeros(Float32, 2, 4), ones(Float32, 4), zeros(Float32, 256, 4), (32, 32))
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa_sp, fb_sp)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa_sp, fb_sp)
+
+        buf1 = Array{Float32,4}(undef, 32, 32, 1, 1)
+        buf3 = Array{Float32,4}(undef, 32, 32, 3, 1)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32!(buf1, buf3, img_f32)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32!(buf1, buf3, img_f32)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32!(buf1, buf3, it_hwc)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32!(buf1, buf3, it_hwc)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._xfeat_multiscale_budgets(4096)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._xfeat_multiscale_budgets(4096)
     end
 
     @testset "CPU Operators JET Analysis" begin
@@ -172,6 +181,12 @@ end
 
             JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(xfs, it, it)
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(xfs, it, it)
+
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.workspace(xfs; height = 64, width = 80)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.workspace(xfs; height = 64, width = 80)
+            xfs_ws = NeuralFeatures.workspace(xfs; height = 64, width = 64)
+            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(xfs_ws, xfs, it, it)
+            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(xfs_ws, xfs, it, it)
         end
     end
 

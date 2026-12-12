@@ -1044,5 +1044,40 @@ end
             @test_throws ArgumentError NeuralFeatures.match_features(NeuralFeatures.MutualNearestNeighbors(), fa_al_gpu, fb_sp_gpu)
             GC.gc(true); CUDA.reclaim()
         end
+
+        @testset "v0.2.0 CUDA XFeatStarWorkspace Reuse & Lease" begin
+            if isfile(paths.xfeat)
+                ga = CUDA.CuArray(a)
+                gb = CUDA.CuArray(b)
+                host_whcb = permutedims(cat(a, b; dims=4), (2, 1, 3, 4))
+                host_view_a = NeuralFeatures.ImageTensor(view(host_whcb, :, :, :, 1:1), :WHCB)
+                host_view_b = NeuralFeatures.ImageTensor(view(host_whcb, :, :, :, 2:2), :WHCB)
+
+                for ms in (true, false)
+                    m = NeuralFeatures.prepare(
+                        NeuralFeatures.XFeatStar(; top_k=256, multiscale=ms, confidence_threshold=0.12);
+                        context=ctx, checkpoint_path=paths.xfeat,
+                    )
+                    ws = NeuralFeatures.workspace(m; height=size(a, 1), width=size(a, 2))
+                    @test typeof(ws).name.name === :XFeatStarCUDAWorkspace
+
+                    ref = NeuralFeatures.match_images(m, a, b)
+                    for (ia, ib) in ((a, b), (ga, gb), (host_view_a, host_view_b))
+                        got = NeuralFeatures.match_images!(ws, m, ia, ib)
+                        @test Array(got.keypoints_a) == Array(ref.keypoints_a)
+                        @test Array(got.keypoints_b) == Array(ref.keypoints_b)
+                        @test Array(got.scores) == Array(ref.scores)
+                    end
+
+                    @test_throws DimensionMismatch NeuralFeatures.match_images!(ws, m, a, b[:, 1:32])
+                    @test_throws ErrorException Base.invokelatest(
+                        NeuralFeatures._cuda_ext()._with_cuda_lease,
+                        _ -> NeuralFeatures.match_images!(ws, m, a, b),
+                        ws,
+                    )
+                end
+                GC.gc(true); CUDA.reclaim()
+            end
+        end
     end
 end

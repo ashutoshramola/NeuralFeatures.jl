@@ -1,0 +1,49 @@
+name: Scheduled Full Model & GPU Verification
+
+on:
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      run_cuda:
+        description: 'Run CUDA regression suite on self-hosted GPU runner'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  full-artifact-inference:
+    name: Full Artifact Inference - Julia 1.13
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.13'
+      - uses: julia-actions/cache@v2
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+        env:
+          NEURALFEATURES_ARTIFACT_TESTS: full
+        with:
+          force_version_in_pkg_test: true
+
+  cuda-regression:
+    name: CUDA Regression Suite
+    if: github.event_name == 'workflow_dispatch' && inputs.run_cuda == true
+    runs-on: [self-hosted, gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.13'
+      - name: Run CUDA suite
+        env:
+          NEURALFEATURES_ARTIFACT_TESTS: full
+        run: |
+          julia --project=test/cuda -e 'using Pkg; Pkg.instantiate()'
+          julia --project=test/cuda test/cuda/runtests.jl

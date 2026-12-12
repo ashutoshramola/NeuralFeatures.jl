@@ -1,77 +1,98 @@
 @inline _img_f32(v::UInt8) = Float32(v) * (1.0f0 / 255.0f0)
 @inline _img_f32(v::Real) = Float32(v)
 
-function _to_whcb_f32(img::AbstractMatrix{<:Real})::Array{Float32,4}
-    h, w = size(img)
-    out = Array{Float32,4}(undef, w, h, 1, 1)
-    @inbounds for (y, ay) in enumerate(axes(img, 1)), (x, ax) in enumerate(axes(img, 2))
-        out[x, y, 1, 1] = _img_f32(img[ay, ax])
+function _whcb_dims(data::AbstractArray, layout::Symbol)::NTuple{4,Int}
+    if layout === :HW
+        return (size(data, 2), size(data, 1), 1, 1)
+    elseif layout === :HWC
+        return (size(data, 2), size(data, 1), size(data, 3), 1)
+    elseif layout === :CHW
+        return (size(data, 3), size(data, 2), size(data, 1), 1)
+    elseif layout === :WHC
+        return (size(data, 1), size(data, 2), size(data, 3), 1)
+    elseif layout === :WHCB
+        return (size(data, 1), size(data, 2), size(data, 3), size(data, 4))
+    else # :NCHW
+        return (size(data, 4), size(data, 3), size(data, 2), size(data, 1))
     end
-    return out
 end
 
-function _to_whcb_f32_convert(data::AbstractArray, layout::Symbol)::Array{Float32,4}
+function _copy_to_whcb_f32!(out::Array{Float32,4}, data::AbstractArray, layout::Symbol)::Array{Float32,4}
     if layout === :HW
-        h, w = size(data)
-        out = Array{Float32,4}(undef, w, h, 1, 1)
         @inbounds for (y, ay) in enumerate(axes(data, 1)), (x, ax) in enumerate(axes(data, 2))
             out[x, y, 1, 1] = _img_f32(data[ay, ax])
         end
-        return out
     elseif layout === :HWC
-        h, w, c = size(data)
-        out = Array{Float32,4}(undef, w, h, c, 1)
         @inbounds for (ci, ac) in enumerate(axes(data, 3)),
             (y, ay) in enumerate(axes(data, 1)),
             (x, ax) in enumerate(axes(data, 2))
             out[x, y, ci, 1] = _img_f32(data[ay, ax, ac])
         end
-        return out
     elseif layout === :CHW
-        c, h, w = size(data)
-        out = Array{Float32,4}(undef, w, h, c, 1)
         @inbounds for (ci, ac) in enumerate(axes(data, 1)),
             (y, ay) in enumerate(axes(data, 2)),
             (x, ax) in enumerate(axes(data, 3))
             out[x, y, ci, 1] = _img_f32(data[ac, ay, ax])
         end
-        return out
     elseif layout === :WHC
-        w, h, c = size(data)
-        out = Array{Float32,4}(undef, w, h, c, 1)
         @inbounds for (ci, ac) in enumerate(axes(data, 3)),
             (y, ay) in enumerate(axes(data, 2)),
             (x, ax) in enumerate(axes(data, 1))
             out[x, y, ci, 1] = _img_f32(data[ax, ay, ac])
         end
-        return out
     elseif layout === :WHCB
-        w, h, c, b = size(data)
-        out = Array{Float32,4}(undef, w, h, c, b)
         @inbounds for (bi, ab) in enumerate(axes(data, 4)),
             (ci, ac) in enumerate(axes(data, 3)),
             (y, ay) in enumerate(axes(data, 2)),
             (x, ax) in enumerate(axes(data, 1))
             out[x, y, ci, bi] = _img_f32(data[ax, ay, ac, ab])
         end
-        return out
     else # :NCHW
-        b, c, h, w = size(data)
-        out = Array{Float32,4}(undef, w, h, c, b)
         @inbounds for (bi, ab) in enumerate(axes(data, 1)),
             (ci, ac) in enumerate(axes(data, 2)),
             (y, ay) in enumerate(axes(data, 3)),
             (x, ax) in enumerate(axes(data, 4))
             out[x, y, ci, bi] = _img_f32(data[ab, ac, ay, ax])
         end
-        return out
     end
+    return out
+end
+
+function _to_whcb_f32(img::AbstractMatrix{<:Real})::Array{Float32,4}
+    out = Array{Float32,4}(undef, size(img, 2), size(img, 1), 1, 1)
+    return _copy_to_whcb_f32!(out, img, :HW)
+end
+
+function _to_whcb_f32_convert(data::AbstractArray, layout::Symbol)::Array{Float32,4}
+    out = Array{Float32,4}(undef, _whcb_dims(data, layout)...)
+    return _copy_to_whcb_f32!(out, data, layout)
 end
 
 @inline function _to_whcb_f32(it::ImageTensor)::Array{Float32,4}
     data = it.data
     if it.layout === :WHCB && data isa Array{Float32,4}
         return data
+    end
+    return _to_whcb_f32_convert(data, it.layout)
+end
+
+@inline function _to_whcb_f32!(buf1::Array{Float32,4}, ::Array{Float32,4}, img::AbstractMatrix{<:Real})::Array{Float32,4}
+    if (size(img, 2), size(img, 1), 1, 1) == size(buf1)
+        return _copy_to_whcb_f32!(buf1, img, :HW)
+    end
+    return _to_whcb_f32(img)
+end
+
+@inline function _to_whcb_f32!(buf1::Array{Float32,4}, buf3::Array{Float32,4}, it::ImageTensor)::Array{Float32,4}
+    data = it.data
+    if it.layout === :WHCB && data isa Array{Float32,4}
+        return data
+    end
+    dims = _whcb_dims(data, it.layout)
+    if dims == size(buf1)
+        return _copy_to_whcb_f32!(buf1, data, it.layout)
+    elseif dims == size(buf3)
+        return _copy_to_whcb_f32!(buf3, data, it.layout)
     end
     return _to_whcb_f32_convert(data, it.layout)
 end
