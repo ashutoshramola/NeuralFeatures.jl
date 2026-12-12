@@ -3,9 +3,14 @@
 
 Materialize device-resident inference results (such as `Features`, `SparseMatches`,
 `CoordinateMatches`, or `DenseWarp` on `CUDABackend`) onto CPU memory after synchronizing
-pending device work. Acts as a zero-copy identity on host-resident results.
+pending device work. Dense host results backed by ordinary Julia arrays are
+returned unchanged. Views and other wrappers are materialized as arrays.
 """
 to_host(x) = x
+
+to_host(f::Features{F,Matrix{Float32},Vector{Float32},Matrix{Float32}}) where {F} = f
+to_host(m::SparseMatches{Vector{Int32},Vector{Float32}}) = m
+to_host(w::DenseWarp{Array{Float32,3},Matrix{Float32}}) = w
 
 function to_host(f::Features)
     return Features(

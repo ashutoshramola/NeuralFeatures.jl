@@ -94,9 +94,17 @@ function _xfeatstar_scale_cpu_ws(w::Int, h::Int, scale::Float64, budget::Int)
     return ws_scale, s1, s3, n_cells
 end
 
+function _check_xfeatstar_workspace(spec::XFeatStar, height::Int, width::Int, batch::Int)
+    # A zero budget skips the 0.6x pass entirely.
+    small_budget, _ = _xfeat_multiscale_budgets(spec.top_k)
+    min_extent = spec.multiscale && small_budget > 0 ? 54 : 32
+    min(height, width) >= min_extent && batch == 1 ||
+        throw(ArgumentError("XFeatStar workspace requires height and width ≥ $min_extent and batch == 1"))
+    return nothing
+end
+
 function workspace(matcher::PreparedModel{XFeatStar,CPU,FP32,XFeatCPUWeights}; height::Int, width::Int, batch::Int=1)
-    min(height, width) >= 32 && batch == 1 ||
-        throw(ArgumentError("XFeatStar workspace requires height and width ≥ 32 and batch == 1"))
+    _check_xfeatstar_workspace(matcher.spec, height, width, batch)
     top_k = matcher.spec.top_k
     multiscale = matcher.spec.multiscale
     if !multiscale
@@ -157,8 +165,7 @@ function workspace(matcher::PreparedModel{XFeatStar,CPU,FP32,XFeatCPUWeights}; h
 end
 
 function workspace(matcher::PreparedModel{XFeatStar,CUDABackend,P,W}; height::Int, width::Int, batch::Int=1) where {P,W}
-    min(height, width) >= 32 && batch == 1 ||
-        throw(ArgumentError("XFeatStar workspace requires height and width ≥ 32 and batch == 1"))
+    _check_xfeatstar_workspace(matcher.spec, height, width, batch)
     ext = _cuda_ext()
     ext === nothing && error("CUDA extension not loaded.")
     return Base.invokelatest(ext.xfeatstar_cuda_workspace, matcher, height, width, batch)

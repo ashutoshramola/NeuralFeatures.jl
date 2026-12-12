@@ -41,11 +41,18 @@ def parse_hpatches_h_0based(path: Path) -> np.ndarray:
     return np.asarray(vals, dtype=np.float64).reshape(3, 3)
 
 
+def pixel_transform(sx: float, sy: float, zero_based: bool) -> np.ndarray:
+    """Map input pixel centers to one-based centers after a full-frame resize."""
+    offset = 0.5 if zero_based else -0.5
+    return np.array([[sx, 0.0, 0.5 + sx * offset],
+                     [0.0, sy, 0.5 + sy * offset],
+                     [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
 def h_to_1based(h0: np.ndarray, sx_a: float = 1.0, sy_a: float = 1.0, sx_b: float = 1.0, sy_b: float = 1.0) -> np.ndarray:
-    t = np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    sa = np.diag([sx_a, sy_a, 1.0])
-    sb = np.diag([sx_b, sy_b, 1.0])
-    return t @ sb @ h0 @ np.linalg.inv(sa) @ np.linalg.inv(t)
+    a = pixel_transform(sx_a, sy_a, True)
+    b = pixel_transform(sx_b, sy_b, True)
+    return b @ h0 @ np.linalg.inv(a)
 
 
 def pack_hpatches(hpatches_dir: Path, max_pairs: int | None, resize_hw: tuple[int, int] | None) -> dict[str, torch.Tensor]:
@@ -75,7 +82,8 @@ def pack_hpatches(hpatches_dir: Path, max_pairs: int | None, resize_hw: tuple[in
             h1 = h_to_1based(h0, wa1 / wa0, ha1 / ha0, wb1 / wb0, hb1 / hb0)
             idx += 1
             pfx = f"h_{idx:02d}"
-            tensors[f"{pfx}_img_a"] = torch.from_numpy(np.ascontiguousarray(img_a))
+            # SafeTensors requires distinct storage for the repeated reference in each pair.
+            tensors[f"{pfx}_img_a"] = torch.from_numpy(img_a.copy(order="C"))
             tensors[f"{pfx}_img_b"] = torch.from_numpy(np.ascontiguousarray(img_b))
             tensors[f"{pfx}_H"] = torch.from_numpy(np.ascontiguousarray(h1))
             if max_pairs is not None and idx >= max_pairs:
@@ -88,7 +96,6 @@ def pack_hpatches(hpatches_dir: Path, max_pairs: int | None, resize_hw: tuple[in
 def pack_pose_csv(csv_path: Path, zero_based_intrinsics: bool, max_pairs: int | None, resize_hw: tuple[int, int] | None) -> dict[str, torch.Tensor]:
     tensors: dict[str, torch.Tensor] = {}
     base_dir = csv_path.resolve().parent
-    c_off = 1.0 if zero_based_intrinsics else 0.0
     idx = 0
     with csv_path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
@@ -102,18 +109,18 @@ def pack_pose_csv(csv_path: Path, zero_based_intrinsics: bool, max_pairs: int | 
             sx_a, sy_a = img_a.shape[1] / raw_a.shape[1], img_a.shape[0] / raw_a.shape[0]
             sx_b, sy_b = img_b.shape[1] / raw_b.shape[1], img_b.shape[0] / raw_b.shape[0]
 
-            ka = np.array(
+            ka = pixel_transform(sx_a, sy_a, zero_based_intrinsics) @ np.array(
                 [
-                    [float(row["fx_a"]) * sx_a, 0.0, (float(row["cx_a"]) + c_off) * sx_a],
-                    [0.0, float(row["fy_a"]) * sy_a, (float(row["cy_a"]) + c_off) * sy_a],
+                    [float(row["fx_a"]), 0.0, float(row["cx_a"])],
+                    [0.0, float(row["fy_a"]), float(row["cy_a"])],
                     [0.0, 0.0, 1.0],
                 ],
                 dtype=np.float64,
             )
-            kb = np.array(
+            kb = pixel_transform(sx_b, sy_b, zero_based_intrinsics) @ np.array(
                 [
-                    [float(row["fx_b"]) * sx_b, 0.0, (float(row["cx_b"]) + c_off) * sx_b],
-                    [0.0, float(row["fy_b"]) * sy_b, (float(row["cy_b"]) + c_off) * sy_b],
+                    [float(row["fx_b"]), 0.0, float(row["cx_b"])],
+                    [0.0, float(row["fy_b"]), float(row["cy_b"])],
                     [0.0, 0.0, 1.0],
                 ],
                 dtype=np.float64,

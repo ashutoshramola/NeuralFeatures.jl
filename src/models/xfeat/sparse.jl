@@ -253,7 +253,10 @@ function match_features(
     size(features_a.descriptors, 1) == size(features_b.descriptors, 1) ||
         throw(DimensionMismatch("descriptor widths differ"))
     ext = _cuda_ext()
-    ext !== nothing && return Base.invokelatest(ext.match_features_cuda, matcher, features_a, features_b)
+    if ext !== nothing && (features_a.descriptors isa ext.CUDA.AnyCuArray ||
+                           features_b.descriptors isa ext.CUDA.AnyCuArray)
+        return Base.invokelatest(ext.match_features_cuda, matcher, features_a, features_b)
+    end
     return match_features(matcher, to_host(features_a), to_host(features_b))
 end
 

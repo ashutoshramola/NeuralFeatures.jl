@@ -41,6 +41,8 @@ jobs:
           version: '1.13'
       - uses: julia-actions/cache@v2
       - name: Run independent JET static analysis
+        env:
+          NEURALFEATURES_ARTIFACT_TESTS: light
         run: |
           julia --project=jet -e 'using Pkg; Pkg.instantiate(); include("jet/verify.jl")'
 

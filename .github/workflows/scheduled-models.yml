@@ -31,6 +31,11 @@ jobs:
           NEURALFEATURES_ARTIFACT_TESTS: full
         with:
           force_version_in_pkg_test: true
+      - name: Run full artifact-backed JET static analysis
+        env:
+          NEURALFEATURES_ARTIFACT_TESTS: full
+        run: |
+          julia --project=jet -e 'using Pkg; Pkg.instantiate(); include("jet/verify.jl")'
 
   cuda-regression:
     name: CUDA Regression Suite

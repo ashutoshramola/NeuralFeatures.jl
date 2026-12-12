@@ -149,6 +149,10 @@ end
 
         m = NF.SparseMatches(Int32[1, 2], Int32[3, 4], Float32[0.9, 0.8])
         @test NF.to_host(m).indices_a == Int32[1, 2]
+        @test NF.to_host(m) === m
+        @test NF.to_host(f) === f
+        w = NF.DenseWarp(zeros(Float32, 2, 3, 4), ones(Float32, 3, 4), (4, 3), (4, 3))
+        @test NF.to_host(w) === w
     end
 
     @testset "v0.1.2 MNN Families, Host Views & Atomic Artifacts" begin
@@ -175,6 +179,14 @@ end
 
         fa_bad = NF.Features(NF.ALIKEDDescriptor(), zeros(Float32, 2, 0), Float32[], zeros(Float32, 64, 0), (64, 64))
         @test_throws DimensionMismatch NF.match_features(NF.MutualNearestNeighbors(), fa_bad, fa_al)
+
+        for ms in (false, true), k in (1, 4, 5, 4096)
+            spec = NF.XFeatStar(; multiscale=ms, top_k=k)
+            n = ms && k >= 5 ? 54 : 32
+            @test NF._check_xfeatstar_workspace(spec, n, n, 1) === nothing
+            @test_throws ArgumentError NF._check_xfeatstar_workspace(spec, n - 1, n, 1)
+            @test_throws ArgumentError NF._check_xfeatstar_workspace(spec, n, n - 1, 1)
+        end
 
         v = view(Float32.(reshape(1:(8 * 6 * 3 * 2), 8, 6, 3, 2)), :, :, :, 1:1)
         out = NF._cuda_img_input(NF.ImageTensor(v, :WHCB))

@@ -4,6 +4,18 @@ using cuDNN
 using ImageCore
 using NeuralFeatures
 
+include(joinpath(@__DIR__, "..", "test_helpers.jl"))
+
+@testset "MNN preserves host storage when the CUDA extension is loaded" begin
+    d = zeros(Float32, 128, 2)
+    d[1, 1] = d[2, 2] = 1f0
+    f = NeuralFeatures.Features(NeuralFeatures.ALIKEDDescriptor(), zeros(Float32, 2, 2),
+                                ones(Float32, 2), view(d, :, :), (16, 16))
+    m = match_features(NeuralFeatures.MutualNearestNeighbors(), f, f)
+    @test m.scores isa Vector{Float32}
+    @test m.indices_b == Int32[1, 2]
+end
+
 @testset "NeuralFeaturesCUDAExt Smoke Tests" begin
     @test CUDA.functional()
     @test cuDNN.functional()
@@ -38,8 +50,7 @@ end
     golden_path = joinpath(dl_dir, "xfeat_golden.safetensors")
 
     if !(isfile(ckpt_path) && isfile(golden_path))
-        @info "Skipping CUDA XFeat parity tests (downloaded fixtures not present)"
-        @test true
+        _record_skip!("CUDA XFeat parity", "local checkpoints or golden reference missing")
     else
         st = NeuralFeatures.SafeTensors
         sf = st.load_safetensors(golden_path)
@@ -202,8 +213,7 @@ end
     golden_path = joinpath(dl_dir, "phase2a_golden.safetensors")
 
     if !(isfile(sp_ckpt) && isfile(lg_sp_ckpt) && isfile(lg_al_ckpt) && isfile(golden_path))
-        @info "Skipping Phase 2A CUDA parity tests (downloaded fixtures not present)"
-        @test true
+        _record_skip!("Phase 2A CUDA parity", "local checkpoints or golden reference missing")
     else
         st = NeuralFeatures.SafeTensors
         sf = _cuda_read_i32_golden(golden_path)
@@ -353,8 +363,7 @@ end
     golden_path = joinpath(dl_dir, "phase2b_golden.safetensors")
 
     if !(isfile(al_ckpt) && isfile(lg_al_ckpt) && isfile(golden_path))
-        @info "Skipping Phase 2B ALIKED CUDA parity tests (downloaded fixtures not present)"
-        @test true
+        _record_skip!("Phase 2B ALIKED CUDA parity", "local checkpoints or golden reference missing")
     else
         st = NeuralFeatures.SafeTensors
         sf = st.load_safetensors(golden_path)
@@ -465,8 +474,7 @@ include(joinpath(@__DIR__, "..", "loftr_ops.jl"))
     golden_path = joinpath(dl_dir, "phase3a_golden.safetensors")
 
     if !(isfile(loftr_ckpt) && isfile(golden_path))
-        @info "Skipping Phase 3A LoFTR CUDA parity tests (downloaded fixtures not present)"
-        @test true
+        _record_skip!("Phase 3A LoFTR CUDA parity", "local checkpoints or golden reference missing")
     else
         st = NeuralFeatures.SafeTensors
         sf = st.load_safetensors(golden_path)
@@ -551,8 +559,7 @@ include(joinpath(@__DIR__, "..", "tiny_roma_ops.jl"))
     golden_path = joinpath(dl_dir, "phase3b_golden.safetensors")
 
     if !(isfile(tr_ckpt) && isfile(golden_path))
-        @info "Skipping Phase 3B TinyRoMa CUDA parity tests (downloaded fixtures not present)"
-        @test true
+        _record_skip!("Phase 3B TinyRoMa CUDA parity", "local checkpoints or golden reference missing")
     else
         st = NeuralFeatures.SafeTensors
         sf = st.load_safetensors(golden_path)
@@ -730,8 +737,7 @@ end
     golden_path = joinpath(dl_dir, "phase3c_golden.safetensors")
 
     if !(isfile(roma_ckpt) && isfile(golden_path))
-        @info "Skipping Phase 3C Full RoMa CUDA parity tests (downloaded fixtures not present)"
-        @test true
+        _record_skip!("Phase 3C Full RoMa CUDA parity", "local checkpoints or golden reference missing")
     else
         GC.gc(true)
         CUDA.reclaim()
@@ -827,6 +833,8 @@ end
     if all(isfile, (xfeat, tiny, golden))
         _cuda_test_adaptive(xfeat, tiny, golden)
         GC.gc(true); CUDA.reclaim()
+    else
+        _record_skip!("CUDA adaptive parity", "XFeat, TinyRoMa or golden reference missing")
     end
 end
 
@@ -914,13 +922,38 @@ end
     CUDA.allowscalar(false)
     _cuda_phase5_pose()
     dl = joinpath(@__DIR__, "..", "fixtures", "downloads")
-    paths = (xfeat=joinpath(dl, "xfeat.safetensors"), tiny=joinpath(dl, "tiny_roma_v1_outdoor.safetensors"),
-             loftr=joinpath(dl, "loftr_outdoor.safetensors"), aliked=joinpath(dl, "aliked_n16.safetensors"),
-             glue=joinpath(dl, "lightglue_aliked.safetensors"), roma=joinpath(dl, "roma_outdoor.safetensors"))
+    mode = lowercase(get(ENV, "NEURALFEATURES_ARTIFACT_TESTS", ""))
+    mode in ("", "light", "full") || error("Invalid CUDA artifact test mode: $mode")
+    function test_checkpoint(id, file)
+        if mode == "full" || (mode == "light" && id in (:xfeat, :aliked_n16, :lightglue_aliked))
+            return NeuralFeatures.resolve_checkpoint(NeuralFeatures.checkpoint_info(id))
+        end
+        return joinpath(dl, file)
+    end
+    paths = (xfeat=test_checkpoint(:xfeat, "xfeat.safetensors"),
+             tiny=test_checkpoint(:tiny_roma, "tiny_roma_v1_outdoor.safetensors"),
+             loftr=test_checkpoint(:loftr_outdoor, "loftr_outdoor.safetensors"),
+             aliked=test_checkpoint(:aliked_n16, "aliked_n16.safetensors"),
+             glue=test_checkpoint(:lightglue_aliked, "lightglue_aliked.safetensors"),
+             roma=test_checkpoint(:roma_outdoor, "roma_outdoor.safetensors"))
     ctx = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend())
     mixed = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(); precision=NeuralFeatures.MixedPrecision())
     a = Float32[mod((29x + 17y)^2 + 7x*y, 251) / 250 for y in 1:64, x in 1:80]
     b = circshift(a, (0, 8))
+    if mode == "full"
+        @testset "LightGlue SuperPoint CUDA artifact inference" begin
+            # Synthetic descriptors avoid downloading the restricted extractor.
+            checkpoint = test_checkpoint(:lightglue_superpoint, "lightglue_superpoint.safetensors")
+            lg = prepare(NeuralFeatures.LightGlue(:superpoint); context=ctx, checkpoint_path=checkpoint)
+            d = Float32[sin(0.17 * i * j) for i in 1:256, j in 1:4]
+            d ./= sqrt.(sum(abs2, d; dims=1))
+            f = NeuralFeatures.Features(NeuralFeatures.SuperPointDescriptor(),
+                Float32[12 28 40 60; 12 22 35 46], ones(Float32, 4), d, size(a))
+            matches = match_features(lg, f, f)
+            @test matches.scores isa CuVector{Float32}
+            @test !isempty(matches.scores) && all(isfinite, matches.scores)
+        end
+    end
     for (name, spec, path, run_ctx) in (
         ("XFeatStar", NeuralFeatures.XFeatStar(; top_k=512, confidence_threshold=0.12), paths.xfeat, ctx),
         ("LoFTR", NeuralFeatures.LoFTR(), paths.loftr, ctx),
@@ -1059,6 +1092,9 @@ end
                         context=ctx, checkpoint_path=paths.xfeat,
                     )
                     ws = NeuralFeatures.workspace(m; height=size(a, 1), width=size(a, 2))
+                    if ms
+                        @test_throws ArgumentError NeuralFeatures.workspace(m; height=53, width=80)
+                    end
                     @test typeof(ws).name.name === :XFeatStarCUDAWorkspace
 
                     ref = NeuralFeatures.match_images(m, a, b)
@@ -1081,3 +1117,5 @@ end
         end
     end
 end
+
+_report_skipped_suites()

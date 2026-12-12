@@ -263,14 +263,32 @@ end
 function eval_model(label::String, model, use_ws::Bool, h_pairs, p_pairs, backend::NF.AbstractBackend)
     sync = backend isa NF.CUDABackend
     ws_cache = Dict{Tuple{Int,Int},Any}()
-    get_ws(h, w) = use_ws ? get!(() -> NF.workspace(model; height = h, width = w), ws_cache, (h, w)) : nothing
+    function get_ws(pair)
+        use_ws || return nothing
+        h, w = size(pair.img_a, 1), size(pair.img_a, 2)
+        (h, w) == (size(pair.img_b, 1), size(pair.img_b, 2)) || return nothing
+        # Keep only the current resolution in memory.
+        haskey(ws_cache, (h, w)) || empty!(ws_cache)
+        return get!(ws_cache, (h, w)) do
+            NF.workspace(model; height=h, width=w)
+        end
+    end
+    fallbacks = use_ws ? count(p -> size(p.img_a) != size(p.img_b), Iterators.flatten((h_pairs, p_pairs))) : 0
 
     warm_pair = isempty(h_pairs) ? p_pairs[1] : h_pairs[1]
     wa = prep_bench_input(warm_pair.img_a, backend)
     wb = prep_bench_input(warm_pair.img_b, backend)
-    wws = get_ws(size(warm_pair.img_a, 1), size(warm_pair.img_a, 2))
+    wws = get_ws(warm_pair)
     _bench_call(model, wws, wa, wb, sync)
-    alloc_bytes = @allocated _bench_call(model, wws, wa, wb, sync)
+    if sync
+        stats = CUDA.@timed _bench_call(model, wws, wa, wb, true)
+        alloc_bytes = stats.cpu_bytes
+        device_info = " first_device_mib=$(round(stats.gpu_bytes / 1024^2; digits=3))"
+    else
+        alloc_bytes = @allocated _bench_call(model, wws, wa, wb, false)
+        device_info = ""
+    end
+    wws = nothing
 
     times = Float64[]
     h_errs = Float64[]
@@ -279,7 +297,8 @@ function eval_model(label::String, model, use_ws::Bool, h_pairs, p_pairs, backen
         in_a = prep_bench_input(p.img_a, backend)
         in_b = prep_bench_input(p.img_b, backend)
         h, w = size(p.img_a, 1), size(p.img_a, 2)
-        ws = get_ws(h, w)
+        ws = get_ws(p)
+        sync && CUDA.synchronize()
         t0 = time_ns()
         cm = _bench_call(model, ws, in_a, in_b, sync)
         push!(times, (time_ns() - t0) * 1e-6)
@@ -290,7 +309,8 @@ function eval_model(label::String, model, use_ws::Bool, h_pairs, p_pairs, backen
     for p in p_pairs
         in_a = prep_bench_input(p.img_a, backend)
         in_b = prep_bench_input(p.img_b, backend)
-        ws = get_ws(size(p.img_a, 1), size(p.img_a, 2))
+        ws = get_ws(p)
+        sync && CUDA.synchronize()
         t0 = time_ns()
         cm = _bench_call(model, ws, in_a, in_b, sync)
         push!(times, (time_ns() - t0) * 1e-6)
@@ -310,7 +330,7 @@ function eval_model(label::String, model, use_ws::Bool, h_pairs, p_pairs, backen
     alloc_mib = round(alloc_bytes / 1024^2; digits = 3)
     h_str = isempty(h_errs) ? "" : " H-AUC@3/5/10=$(round.(NF.compute_auc(h_errs, (3.0, 5.0, 10.0)) .* 100.0; digits=1))"
     p_str = isempty(p_errs) ? "" : " Pose-AUC@5/10/20=$(round.(NF.compute_auc(p_errs, (5.0, 10.0, 20.0)) .* 100.0; digits=1))"
-    println("  $(rpad(label, 38)) p50=$(lpad(p50, 7))ms p95=$(lpad(p95, 7))ms alloc=$(lpad(alloc_mib, 7))MiB$(h_str)$(p_str)")
+    println("  $(rpad(label, 38)) p50=$(lpad(p50, 7))ms p95=$(lpad(p95, 7))ms first_host_mib=$(alloc_mib)$(device_info) fallback_pairs=$(fallbacks)$(h_str)$(p_str)")
     flush(stdout)
     return alloc_bytes
 end
@@ -357,6 +377,9 @@ function main()
     ("--help" in ARGS || "-h" in ARGS || isempty(ARGS)) && (print_usage(); return)
     cpu_only = "--cpu-only" in ARGS
     cuda_only = "--cuda-only" in ARGS
+    cpu_only && cuda_only && error("Choose only one of --cpu-only and --cuda-only")
+    cuda_only && !(CUDA.functional() && cuDNN.functional()) &&
+        error("--cuda-only requires working CUDA and cuDNN")
     zero_based_k = "--zero-based-intrinsics" in ARGS
     smoke = "--smoke" in ARGS
 
@@ -380,6 +403,7 @@ function main()
         end
     end
 
+    max_pairs > 0 || error("--max-pairs must be positive")
     h_pairs = NamedTuple[]
     p_pairs = NamedTuple[]
     if smoke
@@ -395,6 +419,7 @@ function main()
         error("Select one mode: --smoke, --hpatches, --pose-csv, or --bundle")
     end
 
+    isempty(h_pairs) && isempty(p_pairs) && error("No benchmark pairs found")
     println("Pairs loaded: homography=$(length(h_pairs)), pose=$(length(p_pairs))")
     run_benchmarks(h_pairs, p_pairs; smoke = smoke, cpu_only = cpu_only, cuda_only = cuda_only)
 end

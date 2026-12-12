@@ -4,6 +4,23 @@ using NeuralFeatures
 
 const ST = NeuralFeatures.SafeTensors
 
+include(joinpath(@__DIR__, "..", "test", "test_helpers.jl"))
+
+const _JET_ARTIFACT_MODE = lowercase(get(ENV, "NEURALFEATURES_ARTIFACT_TESTS", ""))
+if !(_JET_ARTIFACT_MODE in ("", "light", "full"))
+    throw(ArgumentError("Unsupported NEURALFEATURES_ARTIFACT_TESTS=$(_JET_ARTIFACT_MODE) (expected empty, \"light\", or \"full\")"))
+end
+
+function _jet_checkpoint(id::Symbol, filename::AbstractString; tier::Symbol = :full)
+    local_path = joinpath(@__DIR__, "..", "test", "fixtures", "downloads", filename)
+    isfile(local_path) && return local_path
+    use_artifact = _JET_ARTIFACT_MODE == "full" || (_JET_ARTIFACT_MODE == "light" && tier === :light)
+    use_artifact || return nothing
+    spec = NeuralFeatures.checkpoint_info(id)
+    spec.artifact_name === nothing && return nothing
+    return NeuralFeatures.resolve_checkpoint(spec)
+end
+
 function _write_jet_fixture(path::String)
     header = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,24]}}"
     hdr_bytes = Vector{UInt8}(codeunits(header))
@@ -91,6 +108,10 @@ end
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._to_whcb_f32!(buf1, buf3, it_hwc)
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._xfeat_multiscale_budgets(4096)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._xfeat_multiscale_budgets(4096)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._check_xfeatstar_workspace(NeuralFeatures.XFeatStar(), 64, 80, 1)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._check_xfeatstar_workspace(NeuralFeatures.XFeatStar(), 64, 80, 1)
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.to_host(fa_al)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.to_host(fa_al)
     end
 
     @testset "CPU Operators JET Analysis" begin
@@ -164,8 +185,8 @@ end
     end
 
     @testset "XFeat CPU Inference JET Analysis" begin
-        ckpt_path = joinpath(@__DIR__, "..", "test", "fixtures", "downloads", "xfeat.safetensors")
-        if isfile(ckpt_path)
+        ckpt_path = _jet_checkpoint(:xfeat, "xfeat.safetensors"; tier = :light)
+        if ckpt_path !== nothing
             xf = NeuralFeatures.prepare(NeuralFeatures.XFeat(); checkpoint_path = ckpt_path)
             xfs = NeuralFeatures.prepare(NeuralFeatures.XFeatStar(); checkpoint_path = ckpt_path)
             img = rand(Float32, 64, 64)
@@ -187,24 +208,18 @@ end
             xfs_ws = NeuralFeatures.workspace(xfs; height = 64, width = 64)
             JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(xfs_ws, xfs, it, it)
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(xfs_ws, xfs, it, it)
+        else
+            _record_skip!("JET XFeat CPU inference", "xfeat checkpoint unavailable")
         end
     end
 
     @testset "SuperPoint & LightGlue CPU JET Analysis" begin
-        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
-        sp_ckpt = joinpath(dl_dir, "superpoint.safetensors")
-        lg_ckpt = joinpath(dl_dir, "lightglue_superpoint.safetensors")
-        if isfile(sp_ckpt) && isfile(lg_ckpt)
-            sp = NeuralFeatures.prepare(NeuralFeatures.SuperPoint(); checkpoint_path = sp_ckpt)
+        sp_ckpt = _jet_checkpoint(:superpoint, "superpoint.safetensors"; tier = :full)
+        lg_ckpt = _jet_checkpoint(:lightglue_superpoint, "lightglue_superpoint.safetensors"; tier = :full)
+        img = rand(Float32, 64, 64)
+        it = NeuralFeatures.ImageTensor(img)
+        if lg_ckpt !== nothing
             lg = NeuralFeatures.prepare(NeuralFeatures.LightGlue(:superpoint); checkpoint_path = lg_ckpt)
-            pipe = NeuralFeatures.prepare(sp, lg)
-            img = rand(Float32, 64, 64)
-            it = NeuralFeatures.ImageTensor(img)
-            ws_sp = NeuralFeatures.workspace(sp; height = 64, width = 64, batch = 1)
-
-            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws_sp, sp, it)
-            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws_sp, sp, it)
-
             fa = NeuralFeatures.Features(NeuralFeatures.SuperPointDescriptor(), rand(Float32, 2, 12) .+ 1.0f0, rand(Float32, 12), rand(Float32, 256, 12), (64, 64))
             ws_lg = NeuralFeatures.workspace(lg; max_keypoints_a = 12, max_keypoints_b = 12)
             out_lg = NeuralFeatures.SparseMatches(zeros(Int32, 12), zeros(Int32, 12), zeros(Float32, 12))
@@ -212,8 +227,21 @@ end
             JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_features!(out_lg, ws_lg, lg, fa, fa)
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_features!(out_lg, ws_lg, lg, fa, fa)
 
-            JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
-            JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
+            if sp_ckpt !== nothing
+                sp = NeuralFeatures.prepare(NeuralFeatures.SuperPoint(); checkpoint_path = sp_ckpt)
+                pipe = NeuralFeatures.prepare(sp, lg)
+                ws_sp = NeuralFeatures.workspace(sp; height = 64, width = 64, batch = 1)
+
+                JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws_sp, sp, it)
+                JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws_sp, sp, it)
+
+                JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
+                JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
+            else
+                _record_skip!("JET SuperPoint CPU inference", "manual superpoint checkpoint missing")
+            end
+        else
+            _record_skip!("JET SuperPoint & LightGlue CPU inference", "superpoint/lightglue_superpoint checkpoints unavailable")
         end
     end
 
@@ -235,10 +263,9 @@ end
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.deform_conv2d!(out_d, x_d, off_d, w_d, b_d, sc_d)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.deform_conv2d!(out_d, x_d, off_d, w_d, b_d, sc_d)
 
-        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
-        al_ckpt = joinpath(dl_dir, "aliked_n16.safetensors")
-        lg_ckpt = joinpath(dl_dir, "lightglue_aliked.safetensors")
-        if isfile(al_ckpt) && isfile(lg_ckpt)
+        al_ckpt = _jet_checkpoint(:aliked_n16, "aliked_n16.safetensors"; tier = :light)
+        lg_ckpt = _jet_checkpoint(:lightglue_aliked, "lightglue_aliked.safetensors"; tier = :light)
+        if al_ckpt !== nothing && lg_ckpt !== nothing
             al = NeuralFeatures.prepare(NeuralFeatures.ALIKED(); checkpoint_path = al_ckpt)
             lg = NeuralFeatures.prepare(NeuralFeatures.LightGlue(:aliked); checkpoint_path = lg_ckpt)
             pipe = NeuralFeatures.prepare(al, lg)
@@ -250,6 +277,8 @@ end
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.extract!(ws_al, al, it)
             JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(pipe, it, it)
+        else
+            _record_skip!("JET ALIKED & LightGlue CPU inference", "aliked_n16/lightglue_aliked checkpoints unavailable")
         end
     end
 
@@ -271,9 +300,8 @@ end
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.loftr_linear_attention!(out, q, k, v, kv, ksum, z; num_heads = 4)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.loftr_linear_attention!(out, q, k, v, kv, ksum, z; num_heads = 4)
 
-        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
-        loftr_ckpt = joinpath(dl_dir, "loftr_outdoor.safetensors")
-        if isfile(loftr_ckpt)
+        loftr_ckpt = _jet_checkpoint(:loftr_outdoor, "loftr_outdoor.safetensors"; tier = :full)
+        if loftr_ckpt !== nothing
             loftr = NeuralFeatures.prepare(NeuralFeatures.LoFTR(); checkpoint_path = loftr_ckpt)
             img = rand(Float32, 64, 64)
             it = NeuralFeatures.ImageTensor(img)
@@ -281,6 +309,8 @@ end
 
             JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_loftr, loftr, it, it)
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_loftr, loftr, it, it)
+        else
+            _record_skip!("JET LoFTR CPU inference", "loftr_outdoor checkpoint unavailable")
         end
     end
 
@@ -296,9 +326,8 @@ end
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.tiny_roma_corr_pos_embed!(w_out, fa, fb, cbuf; exact_softmax = false)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.tiny_roma_corr_pos_embed!(w_out, fa, fb, cbuf; exact_softmax = false)
 
-        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
-        tr_ckpt = joinpath(dl_dir, "tiny_roma_v1_outdoor.safetensors")
-        if isfile(tr_ckpt)
+        tr_ckpt = _jet_checkpoint(:tiny_roma, "tiny_roma_v1_outdoor.safetensors"; tier = :full)
+        if tr_ckpt !== nothing
             tr = NeuralFeatures.prepare(NeuralFeatures.TinyRoMa(); checkpoint_path = tr_ckpt)
             img = rand(Float32, 64, 64, 3)
             it = NeuralFeatures.ImageTensor(img, :HWC)
@@ -306,6 +335,8 @@ end
 
             JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_tr, tr, it, it)
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws_tr, tr, it, it)
+        else
+            _record_skip!("JET TinyRoMa CPU inference", "tiny_roma checkpoint unavailable")
         end
     end
 
@@ -353,9 +384,8 @@ end
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.roma_finalize_dense_warp!(warp, conf, flow, cert, cert, 64, 64; attenuate_cert = true)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.roma_finalize_dense_warp!(warp, conf, flow, cert, cert, 64, 64; attenuate_cert = true)
 
-        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
-        roma_ckpt = joinpath(dl_dir, "roma_outdoor.safetensors")
-        if isfile(roma_ckpt)
+        roma_ckpt = _jet_checkpoint(:roma_outdoor, "roma_outdoor.safetensors"; tier = :full)
+        if roma_ckpt !== nothing
             roma = NeuralFeatures.prepare(
                 NeuralFeatures.RoMa(; variant = :outdoor, coarse_size = (56, 56), upsample_size = (64, 64), upsample = false);
                 checkpoint_path = roma_ckpt,
@@ -369,6 +399,8 @@ end
             roma = nothing
             ws_roma = nothing
             GC.gc()
+        else
+            _record_skip!("JET RoMa CPU inference", "roma_outdoor checkpoint unavailable")
         end
     end
 
@@ -393,9 +425,10 @@ end
         fast, fallback = NeuralFeatures.XFeatStar(), NeuralFeatures.TinyRoMa()
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.AdaptivePipeline(fast, fallback; geometry=:homography)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.AdaptivePipeline(fast, fallback; geometry=:homography)
-        dl_dir = joinpath(@__DIR__, "..", "test", "fixtures", "downloads")
-        paths = (fast=joinpath(dl_dir, "xfeat.safetensors"), fallback=joinpath(dl_dir, "tiny_roma_v1_outdoor.safetensors"))
-        if all(isfile, paths)
+        fast_ckpt = _jet_checkpoint(:xfeat, "xfeat.safetensors"; tier = :light)
+        fallback_ckpt = _jet_checkpoint(:tiny_roma, "tiny_roma_v1_outdoor.safetensors"; tier = :full)
+        if fast_ckpt !== nothing && fallback_ckpt !== nothing
+            paths = (fast = fast_ckpt, fallback = fallback_ckpt)
             spec = NeuralFeatures.AdaptivePipeline(fast, fallback; geometry=:homography)
             cascade = NeuralFeatures.prepare(spec; checkpoint_path=paths)
             img = rand(Float32, 64, 80)
@@ -404,6 +437,8 @@ end
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images(cascade, img, img)
             JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws, cascade, img, img)
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_images!(ws, cascade, img, img)
+        else
+            _record_skip!("JET AdaptivePipeline CPU inference", "xfeat/tiny_roma checkpoints unavailable")
         end
     end
 
@@ -432,8 +467,8 @@ end
         spec = NeuralFeatures.XFeatStar(; top_k=256)
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.MultiScaleMatcher(spec; scales=(1.0, 0.75), flip_horizontal=true)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.MultiScaleMatcher(spec; scales=(1.0, 0.75), flip_horizontal=true)
-        ckpt = joinpath(@__DIR__, "..", "test", "fixtures", "downloads", "xfeat.safetensors")
-        if isfile(ckpt)
+        ckpt = _jet_checkpoint(:xfeat, "xfeat.safetensors"; tier = :light)
+        if ckpt !== nothing
             prepared = NeuralFeatures.prepare(spec; checkpoint_path=ckpt)
             img = rand(Float32, 64, 80)
             stack = NeuralFeatures.prepare(prepared; scales=(1f0, 0.75f0))
@@ -452,6 +487,8 @@ end
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.encode_image(cache, :query, img)
             JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.match_encoded(prepared, enc, enc)
             JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.match_encoded(prepared, enc, enc)
+        else
+            _record_skip!("JET Phase 5 CPU inference", "xfeat checkpoint unavailable")
         end
     end
 
@@ -465,3 +502,5 @@ end
         end
     end
 end
+
+_report_skipped_suites()
