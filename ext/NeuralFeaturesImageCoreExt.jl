@@ -3,7 +3,9 @@ module NeuralFeaturesImageCoreExt
 using ImageCore: ImageCore
 using NeuralFeatures: NeuralFeatures
 
-const _ImageCoreMatrix = AbstractMatrix{<:Union{ImageCore.Gray,ImageCore.AbstractRGB}}
+const _ImageCoreGray = AbstractMatrix{<:Union{ImageCore.AbstractGray,ImageCore.TransparentGray}}
+const _ImageCoreRGB = AbstractMatrix{<:Union{ImageCore.AbstractRGB,ImageCore.TransparentRGB}}
+const _ImageCoreMatrix = Union{_ImageCoreGray,_ImageCoreRGB}
 const _NumericImage = Union{AbstractMatrix{<:Real},NeuralFeatures.ImageTensor}
 
 function NeuralFeatures.encode_image(model::NeuralFeatures.PreparedModel{<:NeuralFeatures.AbstractImageMatcherSpec},
@@ -12,11 +14,11 @@ function NeuralFeatures.encode_image(model::NeuralFeatures.PreparedModel{<:Neura
 end
 
 """
-    ImageTensor(img::AbstractMatrix{<:ImageCore.Gray})
+    ImageTensor(img::AbstractMatrix{<:Union{ImageCore.AbstractGray,ImageCore.TransparentGray}})
 
 Convert a grayscale `ImageCore` matrix `(H, W)` into a `Float32` `:HW` [`NeuralFeatures.ImageTensor`](@ref).
 """
-function NeuralFeatures.ImageTensor(img::AbstractMatrix{<:ImageCore.Gray})
+function NeuralFeatures.ImageTensor(img::_ImageCoreGray)
     h, w = size(img)
     buf = Matrix{Float32}(undef, h, w)
     @inbounds for (j, x) in enumerate(axes(img, 2)), (i, y) in enumerate(axes(img, 1))
@@ -26,11 +28,11 @@ function NeuralFeatures.ImageTensor(img::AbstractMatrix{<:ImageCore.Gray})
 end
 
 """
-    ImageTensor(img::AbstractMatrix{<:ImageCore.AbstractRGB})
+    ImageTensor(img::AbstractMatrix{<:Union{ImageCore.AbstractRGB,ImageCore.TransparentRGB}})
 
-Convert an RGB `ImageCore` matrix `(H, W)` into a `Float32` `(H, W, 3)` `:HWC` [`NeuralFeatures.ImageTensor`](@ref).
+Convert an RGB or RGBA `ImageCore` matrix `(H, W)` into a `Float32` `(H, W, 3)` `:HWC` [`NeuralFeatures.ImageTensor`](@ref).
 """
-function NeuralFeatures.ImageTensor(img::AbstractMatrix{<:ImageCore.AbstractRGB})
+function NeuralFeatures.ImageTensor(img::_ImageCoreRGB)
     h, w = size(img)
     buf = Array{Float32,3}(undef, h, w, 3)
     @inbounds for (j, x) in enumerate(axes(img, 2)), (i, y) in enumerate(axes(img, 1))

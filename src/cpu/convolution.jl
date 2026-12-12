@@ -178,10 +178,10 @@ const _CPU_EMPTY_IMAGE = Array{Float32,4}(undef, 0, 0, 0, 0)
     return nothing
 end
 
-function _cpu_row_worker!(team::_CPUStaticRows, lane::Int)
-    wake = team.wake[lane]
+function _cpu_row_worker!(team::_CPUStaticRows, lane::Int, wake::Base.Event, cancelled::Threads.Atomic{Bool})
     while true
         wait(wake)
+        cancelled[] && return nothing
         try
             _cpu_run_lane!(team, lane)
         catch err
@@ -192,30 +192,49 @@ function _cpu_row_worker!(team::_CPUStaticRows, lane::Int)
     end
 end
 
-function _cpu_pin_row_worker!(team::_CPUStaticRows, lane::Int)
+function _cpu_pin_row_worker!(team::_CPUStaticRows, lane::Int, wake::Base.Event, cancelled::Threads.Atomic{Bool})
     # Task is sticky by default and schedule pins it to this bootstrap thread.
-    lane == 1 || schedule(Task(() -> _cpu_row_worker!(team, lane)))
+    lane == 1 || schedule(Task(() -> _cpu_row_worker!(team, lane, wake, cancelled)))
     return nothing
 end
 
-@noinline function _cpu_start_rows!(team::_CPUStaticRows)
+@noinline function _cpu_start_rows!(team::_CPUStaticRows, starter::F = _cpu_pin_row_worker!) where {F}
     ccall(:jl_in_threaded_region, Cint, ()) == 0 || return false
     lanes = Threads.threadpoolsize()
-    team.wake = [Base.Event(true) for _ in 1:lanes]
-    team.errors = Any[nothing for _ in 1:lanes]
+    lanes <= 1 && return false
+    wakes = [Base.Event(true) for _ in 1:lanes]
+    errs = Any[nothing for _ in 1:lanes]
+    cancelled = Threads.Atomic{Bool}(false)
     try
         Threads.@threads :static for lane in 1:lanes
-            _cpu_pin_row_worker!(team, lane)
+            starter(team, lane, wakes[lane], cancelled)
         end
     catch err
+        cancelled[] = true
+        for lane in 2:lanes
+            notify(wakes[lane])
+        end
         # An unrelated @threads loop can start between the check and bootstrap.
-        err isa ErrorException || rethrow()
-        message = err.msg
-        message isa String && message == "`@threads :static` cannot be used concurrently or nested" || rethrow()
-        empty!(team.wake)
-        return false
+        if err isa ErrorException
+            message = err.msg
+            message isa String && message == "`@threads :static` cannot be used concurrently or nested" && return false
+        end
+        rethrow()
     end
+    team.errors = errs
+    team.wake = wakes
     return true
+end
+
+function _cpu_reset_rows!(team::_CPUStaticRows)
+    empty!(team.wake)
+    empty!(team.errors)
+    team.items = 0
+    team.lanes = 0
+    team.pending[] = 0
+    Base.reset(team.done)
+    _cpu_store_slots!(team.slots, team.idle)
+    return nothing
 end
 
 @inline _cpu_store_slots!(slots::Tuple, args::Tuple) = map((slot, arg) -> (slot[] = arg; nothing), slots, args)

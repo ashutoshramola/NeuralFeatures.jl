@@ -181,8 +181,22 @@ end
     return 0.0f0
 end
 
+@inline function _grid_coord_oob(x::Array{Float32,4}, u::Float32, v::Float32, pad::Int)
+    return !(isfinite(u) && isfinite(v)) ||
+           u < -Float32(pad) || u > Float32(size(x, 1)) + Float32(pad - 1) ||
+           v < -Float32(pad) || v > Float32(size(x, 2)) + Float32(pad - 1)
+end
+
+@inline function _grid_zero!(out::AbstractMatrix{Float32}, j::Int)
+    @inbounds for c in axes(out, 1)
+        out[c, j] = 0.0f0
+    end
+    return nothing
+end
+
 @inline function _grid_sample_point!(out::AbstractMatrix{Float32}, x::Array{Float32,4},
                                       j::Int, bi::Int, u::Float32, v::Float32, ::Val{:nearest})
+    _grid_coord_oob(x, u, v, 2) && return _grid_zero!(out, j)
     ix = round(Int, u, RoundNearest)
     iy = round(Int, v, RoundNearest)
     @inbounds for c in axes(out, 1)
@@ -193,6 +207,7 @@ end
 
 @inline function _grid_sample_point!(out::AbstractMatrix{Float32}, x::Array{Float32,4},
                                       j::Int, bi::Int, u::Float32, v::Float32, ::Val{:bilinear})
+    _grid_coord_oob(x, u, v, 2) && return _grid_zero!(out, j)
     x0 = floor(Int, u)
     y0 = floor(Int, v)
     tx = u - Float32(x0)
@@ -221,6 +236,7 @@ end
 
 @inline function _grid_sample_point!(out::AbstractMatrix{Float32}, x::Array{Float32,4},
                                       j::Int, bi::Int, u::Float32, v::Float32, ::Val{:bicubic})
+    _grid_coord_oob(x, u, v, 3) && return _grid_zero!(out, j)
     x0 = floor(Int, u)
     y0 = floor(Int, v)
     tx = u - Float32(x0)

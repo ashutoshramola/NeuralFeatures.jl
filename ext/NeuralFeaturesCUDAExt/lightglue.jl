@@ -1,8 +1,8 @@
 import NeuralFeatures: _lg_matrix, _lg_vector, _lg_linear!, _lg_mul!, _lg_layernorm_gelu!, _lg_rotary!,
                        _lg_sdpa!, _lg_copy!, _lg_scale!, _lg_add!, _lg_init_side!, _lg_sincos!,
                        _lg_count_low, _lg_prune!, _lg_assignment_reduce!,
-                       _lg_finish_lse!, _lg_certainties!, _lg_assignment_max!, _lg_collect_matches!, _lg_activate!,
-                       _lg_complete!, _lg_owned_matches, _lg_validate_output
+                       _lg_finish_lse!, _lg_certainties!, _lg_assignment_max!, _lg_collect_matches!,
+                       _lg_with_backend, _lg_owned_matches, _lg_validate_output
 
 const _LGCuda = NeuralFeatures.CUDABackend
 
@@ -30,22 +30,29 @@ _lg_cuda_dtype(p::NeuralFeatures.AbstractPrecision) = throw(ArgumentError("unsup
 function prepare_lightglue_cuda(spec::NeuralFeatures.LightGlue, ctx::NeuralFeatures.InferenceContext{_LGCuda},
                                 w::NeuralFeatures.LightGlueWeights)
     T = _lg_cuda_dtype(ctx.precision)
-    CUDA.device!(ctx.backend.device)
-    layers = map(l -> _lg_cuda_layer(T,l),w.layers)
-    token = map(l -> _lg_cuda_linear(Float32,l),w.token_confidence)
-    input = w.input_proj === nothing ? nothing : _lg_cuda_linear(T,w.input_proj)
-    gpu = NeuralFeatures.LightGlueWeights(layers,token,w.confidence_thresholds,CUDA.CuArray(w.posenc),input)
-    return NeuralFeatures.PreparedModel(spec,ctx,gpu)
+    return CUDA.device!(ctx.backend.device) do
+        layers = map(l -> _lg_cuda_layer(T,l),w.layers)
+        token = map(l -> _lg_cuda_linear(Float32,l),w.token_confidence)
+        input = w.input_proj === nothing ? nothing : _lg_cuda_linear(T,w.input_proj)
+        gpu = NeuralFeatures.LightGlueWeights(layers,token,w.confidence_thresholds,CUDA.CuArray(w.posenc),input)
+        NeuralFeatures.PreparedModel(spec,ctx,gpu)
+    end
 end
 
 function lightglue_cuda_workspace(model::NeuralFeatures.PreparedModel{NeuralFeatures.LightGlue,_LGCuda}, a::Int, b::Int)
     backend = model.context.backend
-    CUDA.device!(backend.device)
-    return NeuralFeatures._lg_workspace(backend,_lg_cuda_dtype(model.context.precision),a,b,NeuralFeatures.descriptor_dim(model.spec))
+    return CUDA.device!(backend.device) do
+        NeuralFeatures._lg_workspace(backend,_lg_cuda_dtype(model.context.precision),a,b,NeuralFeatures.descriptor_dim(model.spec))
+    end
 end
 
-_lg_activate!(backend::_LGCuda) = CUDA.device!(backend.device)
-_lg_complete!(::_LGCuda) = CUDA.synchronize()
+function _lg_with_backend(f::F, backend::_LGCuda) where {F}
+    return CUDA.device!(backend.device) do
+        res = f()
+        CUDA.synchronize()
+        res
+    end
+end
 function _lg_mul!(::_LGCuda,out,w,x)
     return _cuda_with_blas_math(eltype(out) === Float32) do
         _cuda_lg_with_host_scalars(eltype(out)) do handle,alpha,beta
@@ -97,6 +104,8 @@ end
 
 function _lg_init_side!(backend::_LGCuda, side::NeuralFeatures._LGSide, features::NeuralFeatures.Features,
                         weights::NeuralFeatures.LightGlueWeights, n::Int)
+    features.keypoints isa CUDA.AnyCuArray && _cuda_check_device(features.keypoints, backend.device, "LightGlue keypoints")
+    features.descriptors isa CUDA.AnyCuArray && _cuda_check_device(features.descriptors, backend.device, "LightGlue descriptors")
     h,w = features.image_size
     _cuda_lg_stage!(NeuralFeatures._lg_cols(side.normalized,n),features.keypoints)
     t = _CUDA_OPERATOR_THREADS

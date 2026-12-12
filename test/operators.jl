@@ -108,7 +108,7 @@ function _ops_mnn_reference(a, b, threshold)
     ia, ib, scores = Int32[], Int32[], Float32[]
     for i in axes(dense, 1)
         score, j = findmax(view(dense, i, :))
-        if argmax(view(dense, :, j)) == i && (threshold <= 0.0f0 || score > threshold)
+        if argmax(view(dense, :, j)) == i && (threshold <= -1.0f0 || score > threshold)
             push!(ia, i)
             push!(ib, j)
             push!(scores, score)
@@ -366,7 +366,7 @@ end
         tie_a = Float32[1 0 1 0 1 0; 0 1 0 1 0 1]
         tie_b = Float32[0 0 1 0 1 1; 1 1 0 1 0 0]
         for (left, right) in ((a, b), (tie_a, tie_b), (ones(Float32, 3, 4), -ones(Float32, 3, 7))),
-            (ta, tb) in ((3, 5), (16, 16), (256, 256)), threshold in (-1.0f0, 0.0f0, 0.25f0, 1.0f0)
+            (ta, tb) in ((3, 5), (16, 16), (256, 256)), threshold in (-1.0f0, -0.2f0, 0.0f0, 0.25f0, 1.0f0)
             ia, ib, scores = Int32[], fill(Int32(-1), size(left, 2)), Float32[]
             scratch = Float32[]
             expected_a, expected_b, expected_scores = _ops_mnn_reference(left, right, threshold)
@@ -384,5 +384,6 @@ end
         @test ops.mnn_tiled!(ia, ib, scores, a, empty, scratch) == 0
         @test (ia, ib, scores, scratch) == (Int32[8], Int32[9], Float32[10], Float32[])
         @test_throws DimensionMismatch ops.mnn_tiled!(ia, ib, scores, a, zeros(Float32, 2, 1), scratch)
+        @test_throws ArgumentError ops.mnn_tiled!(ia, ib, scores, a, b, scratch; min_score=NaN32)
     end
 end

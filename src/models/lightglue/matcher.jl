@@ -221,8 +221,7 @@ function _lg_run!(ws::LightGlueWorkspace, weights::LightGlueWeights, spec::Light
     return lightglue_log_assignment!(ws,m,n;filter_threshold=spec.filter_threshold)
 end
 
-_lg_activate!(::CPU) = nothing
-_lg_complete!(::CPU) = nothing
+_lg_with_backend(f::F, ::CPU) where {F} = f()
 
 function _lg_owned_matches(ws::LightGlueCPUWorkspace, n::Int)
     return SparseMatches(copy(_lg_prefix(ws.idx_a,n)),copy(_lg_prefix(ws.idx_b,n)),copy(_lg_prefix(ws.scores,n)))
@@ -253,12 +252,9 @@ function _lg_match!(finish::F, ws::LightGlueWorkspace{B}, model::PreparedModel{L
         throw(ArgumentError("LightGlue workspace descriptor width or precision differs"))
     m <= size(ws.a.tokens,2) && n <= size(ws.b.tokens,2) || throw(DimensionMismatch("LightGlue workspace capacity exceeded"))
     return _with_lease(ws) do leased
-        _lg_activate!(leased.backend)
-        try
+        _lg_with_backend(leased.backend) do
             count = _lg_run!(leased,model.weights,model.spec,a,b,m,n)
-            return finish(leased,count)
-        finally
-            _lg_complete!(leased.backend)
+            finish(leased,count)
         end
     end
 end

@@ -25,4 +25,27 @@
     Y = zeros(Float32, 2, 2)
     NeuralFeatures._linear_project!(Y, W, X)
     @test Y ≈ W * X
+
+    # _CPUStaticRows failure-recovery and reset
+    calls = Threads.Atomic{Int}(0)
+    team = NeuralFeatures._CPUStaticRows((lo, hi, ref) -> (Threads.atomic_add!(ref, hi - lo + 1); nothing), (Ref(calls),))
+    failing_starter(t, lane, wake, cancelled) = lane == 2 ? error("simulated worker failure") : NeuralFeatures._cpu_pin_row_worker!(t, lane, wake, cancelled)
+    if Threads.threadpoolsize() > 1
+        @test_throws Exception NeuralFeatures._cpu_start_rows!(team, failing_starter)
+        @test isempty(team.wake)
+    else
+        @test !NeuralFeatures._cpu_start_rows!(team, failing_starter)
+    end
+    NeuralFeatures._cpu_rows!(team, 16, true, calls)
+    @test calls[] == 16
+    NeuralFeatures._cpu_reset_rows!(team)
+    @test isempty(team.wake) && team.lanes == 0 && team.pending[] == 0
+
+    # FeaturePipelineWorkspace lease exclusivity
+    pipe_ws = NeuralFeatures.FeaturePipelineWorkspace(NeuralFeatures.CPUWorkspace(16), nothing, Threads.Atomic{Bool}(false))
+    @test NeuralFeatures._with_pipeline_lease(_ -> 99, pipe_ws) == 99
+    @test_throws ErrorException NeuralFeatures._with_pipeline_lease(pipe_ws) do w
+        NeuralFeatures._with_pipeline_lease(_ -> 0, w)
+    end
+    @test !pipe_ws.in_use[]
 end

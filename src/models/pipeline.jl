@@ -97,9 +97,10 @@ function prepare(
     )
 end
 
-mutable struct FeaturePipelineWorkspace{EW<:AbstractWorkspace, MW} <: AbstractWorkspace
+struct FeaturePipelineWorkspace{EW<:AbstractWorkspace, MW} <: AbstractWorkspace
     extractor_ws::EW
     matcher_ws::MW
+    in_use::Threads.Atomic{Bool}
 end
 
 function workspace(
@@ -123,7 +124,18 @@ function workspace(
             batch = batch,
         )
     end
-    return FeaturePipelineWorkspace(ext_ws, mat_ws)
+    return FeaturePipelineWorkspace(ext_ws, mat_ws, Threads.Atomic{Bool}(false))
+end
+
+@inline function _with_pipeline_lease(f::F, ws::FeaturePipelineWorkspace) where {F}
+    if Threads.atomic_cas!(ws.in_use, false, true)
+        throw(ErrorException("FeaturePipelineWorkspace is already leased by another active call."))
+    end
+    try
+        return f(ws)
+    finally
+        ws.in_use[] = false
+    end
 end
 
 function _gather_pipeline_coordinates(
@@ -131,6 +143,15 @@ function _gather_pipeline_coordinates(
     fb::Features{<:DescriptorFamily,Matrix{Float32}},
     m::SparseMatches{Vector{Int32},Vector{Float32}},
 )::CoordinateMatches{Matrix{Float32},Vector{Float32}}
+    return _gather_pipeline_coordinates_cpu(fa, fb, m)
+end
+
+function _gather_pipeline_coordinates_cpu(
+    fa::Features,
+    fb::Features,
+    m::SparseMatches,
+)::CoordinateMatches{Matrix{Float32},Vector{Float32}}
+    Base.require_one_based_indexing(fa.keypoints, fb.keypoints, m.indices_a, m.indices_b, m.scores)
     k = length(m.indices_a)
     pts_a = Matrix{Float32}(undef, 2, k)
     pts_b = Matrix{Float32}(undef, 2, k)
@@ -142,7 +163,8 @@ function _gather_pipeline_coordinates(
         pts_b[1, i] = fb.keypoints[1, ib]
         pts_b[2, i] = fb.keypoints[2, ib]
     end
-    return CoordinateMatches(pts_a, pts_b, m.scores)
+    scores = m.scores isa Vector{Float32} ? m.scores : collect(Float32, m.scores)
+    return CoordinateMatches(pts_a, pts_b, scores)
 end
 
 function _gather_pipeline_coordinates(
@@ -152,9 +174,17 @@ function _gather_pipeline_coordinates(
 )
     ext = _cuda_ext()
     if ext !== nothing
-        return Base.invokelatest(ext.gather_coordinate_matches_cuda, fa.keypoints, fb.keypoints, m.indices_a, m.indices_b, m.scores)
+        cua = ext.CUDA.AnyCuArray
+        has_gpu = (fa.keypoints isa cua) || (fb.keypoints isa cua) ||
+                  (m.indices_a isa cua) || (m.indices_b isa cua) || (m.scores isa cua)
+        if has_gpu
+            (fa.keypoints isa cua && fb.keypoints isa cua &&
+             m.indices_a isa cua && m.indices_b isa cua && m.scores isa cua) ||
+                throw(ArgumentError("Cannot mix host and CUDA storage when gathering pipeline coordinates"))
+            return Base.invokelatest(ext.gather_coordinate_matches_cuda, fa.keypoints, fb.keypoints, m.indices_a, m.indices_b, m.scores)
+        end
     end
-    return _gather_pipeline_coordinates(to_host(fa), to_host(fb), to_host(m))
+    return _gather_pipeline_coordinates_cpu(fa, fb, m)
 end
 
 function match_images(
@@ -174,10 +204,12 @@ function match_images!(
     image_a::Union{AbstractMatrix{<:Real},ImageTensor},
     image_b::Union{AbstractMatrix{<:Real},ImageTensor},
 )
-    fa = extract!(ws.extractor_ws, pipeline.weights.extractor, image_a)
-    fb = extract!(ws.extractor_ws, pipeline.weights.extractor, image_b)
-    m = ws.matcher_ws === nothing ?
-        match_features(pipeline.weights.matcher, fa, fb) :
-        match_features!(ws.matcher_ws, pipeline.weights.matcher, fa, fb)
-    return _gather_pipeline_coordinates(fa, fb, m)
+    return _with_pipeline_lease(ws) do leased
+        fa = extract!(leased.extractor_ws, pipeline.weights.extractor, image_a)
+        fb = extract!(leased.extractor_ws, pipeline.weights.extractor, image_b)
+        m = leased.matcher_ws === nothing ?
+            match_features(pipeline.weights.matcher, fa, fb) :
+            match_features!(leased.matcher_ws, pipeline.weights.matcher, fa, fb)
+        _gather_pipeline_coordinates(fa, fb, m)
+    end
 end

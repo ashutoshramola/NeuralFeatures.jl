@@ -143,19 +143,20 @@ function prepare_loftr_cuda(
     context::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend,P},
     cpu_weights::NeuralFeatures.LoFTRCPUWeights,
 ) where {P<:NeuralFeatures.AbstractPrecision}
-    _select_cuda_device!(context)
-    T, pedantic = _cuda_precision_config(P)
-    weights = _to_loftr_cuda_weights(cpu_weights, T; pedantic = pedantic)
-    return NeuralFeatures.PreparedModel{
-        NeuralFeatures.LoFTR,
-        NeuralFeatures.CUDABackend,
-        P,
-        LoFTRCUDAWeights{T},
-    }(
-        spec,
-        context,
-        weights,
-    )
+    return _with_cuda_context(context) do
+        T, pedantic = _cuda_precision_config(P)
+        weights = _to_loftr_cuda_weights(cpu_weights, T; pedantic = pedantic)
+        NeuralFeatures.PreparedModel{
+            NeuralFeatures.LoFTR,
+            NeuralFeatures.CUDABackend,
+            P,
+            LoFTRCUDAWeights{T},
+        }(
+            spec,
+            context,
+            weights,
+        )
+    end
 end
 
 mutable struct LoFTRFPNCUDA{T<:Union{Float32,Float16}}
@@ -294,8 +295,7 @@ function loftr_cuda_workspace(
             throw(ArgumentError("LoFTR requires $name dimensions divisible by 8 and >= 8, got ($h, $w)"))
     end
     batch == 1 || throw(ArgumentError("LoFTR batch > 1 is not yet enabled (got batch=$batch)"))
-    CUDA.device!(model.context.backend.device)
-
+    CUDA.device!(model.context.backend.device) do
     wac, hac = width_a ÷ 8, height_a ÷ 8
     wbc, hbc = width_b ÷ 8, height_b ÷ 8
     la = wac * hac
@@ -371,6 +371,7 @@ function loftr_cuda_workspace(
         CUDA.CuMatrix{Float32}(undef, 2, max_matches),
         Threads.Atomic{Bool}(false),
     )
+    end
 end
 
 @inline function _with_loftr_cuda_lease(f::F, ws::LoFTRCUDAWorkspace) where {F}
@@ -378,15 +379,16 @@ end
         throw(ErrorException("LoFTRCUDAWorkspace is already leased by another active call."))
     end
     try
-        CUDA.device!(ws.device)
-        return f(ws)
+        return CUDA.device!(ws.device) do
+            f(ws)
+        end
     finally
         ws.in_use[] = false
     end
 end
 
 function _loftr_input_gpu(fpn::LoFTRFPNCUDA, img_in::CUDA.CuArray{Float32,4})
-    return img_in
+    return _cuda_check_device(img_in, _cuda_device_id(fpn.img_gpu3), "LoFTR input tensor")
 end
 
 function _loftr_input_gpu(fpn::LoFTRFPNCUDA, img_in::Array{Float32,4})

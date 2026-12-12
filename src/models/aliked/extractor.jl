@@ -152,7 +152,8 @@ function _aliked_dkd_extract_cpu!(
             n_cand += 1
             ws.cand_xs[n_cand] = Int32(x - 1)
             ws.cand_ys[n_cand] = Int32(y - 1)
-            ws.cand_scores[n_cand] = nms_scores[x, y, 1, 1]
+            s = nms_scores[x, y, 1, 1]
+            ws.cand_scores[n_cand] = ifelse(isfinite(s), s, -Inf32)
         end
         n_sel = topk_desc!(ws.topk_order, view(ws.cand_scores, 1:n_cand), max_keypoints; n = n_cand)
         use_order = true
@@ -176,7 +177,7 @@ function _aliked_dkd_extract_cpu!(
             qy = iy + dy
             if 1 <= qx <= w && 1 <= qy <= h
                 v = score_map[qx, qy, 1, 1]
-                if v > max_v
+                if isfinite(v) && v > max_v
                     max_v = v
                 end
             end
@@ -185,17 +186,28 @@ function _aliked_dkd_extract_cpu!(
         sum_e = 0.0f0
         sum_x = 0.0f0
         sum_y = 0.0f0
-        for dy in -nms_radius:nms_radius, dx in -nms_radius:nms_radius
-            qx = ix + dx
-            qy = iy + dy
-            s_val = (1 <= qx <= w && 1 <= qy <= h) ? score_map[qx, qy, 1, 1] : 0.0f0
-            e = exp((s_val - max_v) / 0.1f0)
-            sum_e += e
-            sum_x += Float32(dx) * e
-            sum_y += Float32(dy) * e
+        if isfinite(max_v)
+            for dy in -nms_radius:nms_radius, dx in -nms_radius:nms_radius
+                qx = ix + dx
+                qy = iy + dy
+                s_val = if 1 <= qx <= w && 1 <= qy <= h
+                    raw = score_map[qx, qy, 1, 1]
+                    ifelse(isfinite(raw), raw, 0.0f0)
+                else
+                    0.0f0
+                end
+                e = exp((s_val - max_v) / 0.1f0)
+                sum_e += e
+                sum_x += Float32(dx) * e
+                sum_y += Float32(dy) * e
+            end
         end
-        px = Float32(x0) + sum_x / sum_e
-        py = Float32(y0) + sum_y / sum_e
+        px = Float32(x0)
+        py = Float32(y0)
+        if sum_e > 0.0f0 && isfinite(sum_x) && isfinite(sum_y)
+            px += sum_x / sum_e
+            py += sum_y / sum_e
+        end
         px_xy[1, i] = px
         px_xy[2, i] = py
         norm_xy[1, i] = (px / wm1) * 2.0f0 - 1.0f0
@@ -220,8 +232,10 @@ function _aliked_sddh_extract_cpu!(
 
     patches = view(ws.patches, :, 1:n_sel)
     @inbounds for i in 1:n_sel
-        ix = unsafe_trunc(Int, px_xy[1, i])
-        iy = unsafe_trunc(Int, px_xy[2, i])
+        px = clamp(ifelse(isfinite(px_xy[1, i]), px_xy[1, i], 0.0f0), 0.0f0, Float32(w - 1))
+        py = clamp(ifelse(isfinite(px_xy[2, i]), px_xy[2, i], 0.0f0), 0.0f0, Float32(h - 1))
+        ix = unsafe_trunc(Int, px)
+        iy = unsafe_trunc(Int, py)
         cx0 = clamp(unsafe_trunc(Int, Float32(ix) - Float32(K) * 0.5f0 + 1.0f0), 0, w - 1 - K)
         cy0 = clamp(unsafe_trunc(Int, Float32(iy) - Float32(K) * 0.5f0 + 1.0f0), 0, h - 1 - K)
         row = 0

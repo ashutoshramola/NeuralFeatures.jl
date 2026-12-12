@@ -220,4 +220,62 @@ end
             @test read(sentinel, String) == expected
         end
     end
+
+    @testset "v0.2.2 Validation, MNN Filtering, NaN Grid Safety, Alpha ImageCore & Cache Layout" begin
+        @test_throws ArgumentError NF.XFeat(; detection_threshold = NaN32)
+        @test_throws ArgumentError NF.XFeat(; detection_threshold = Inf32)
+        @test_throws ArgumentError NF.ALIKED(; detection_threshold = NaN32)
+        @test_throws ArgumentError NF.ALIKED(; detection_threshold = -Inf32)
+        @test NF.ALIKED(; detection_threshold = 0.0f0).detection_threshold == 0.0f0
+        @test_throws ArgumentError NF.SuperPoint(; keypoint_threshold = NaN32)
+        @test_throws ArgumentError NF.SuperPoint(; keypoint_threshold = -0.1f0)
+        @test_throws ArgumentError NF.LightGlue(; depth_confidence = NaN32)
+        @test_throws ArgumentError NF.LightGlue(; filter_threshold = Inf32)
+        @test NF.LightGlue(; depth_confidence = -1.0f0, width_confidence = -1.0f0).depth_confidence == -1.0f0
+        @test_throws ArgumentError NF.MutualNearestNeighbors(; min_score = NaN32)
+        @test_throws ArgumentError NF.MutualNearestNeighbors(; min_score = -1.5f0)
+        @test_throws ArgumentError NF.MutualNearestNeighbors(; min_score = 1.5f0)
+        @test_throws ArgumentError NF.LoFTR(; match_threshold = NaN32)
+        @test_throws ArgumentError NF.LoFTR(; match_threshold = -0.1f0)
+        @test_throws ArgumentError NF.EfficientLoFTR(; match_threshold = 1.2f0)
+
+        k_ab = Float32[1 2; 3 4]
+        da = Float32[1 0; 0 1]
+        db = Float32[-0.5f0 -0.9f0; -0.9f0 0.5f0]
+        fa = NF.Features(NF.XFeatDescriptor(), k_ab, ones(Float32, 2), da, (16, 16))
+        fb = NF.Features(NF.XFeatDescriptor(), k_ab, ones(Float32, 2), db, (16, 16))
+        @test NF.match_features(NF.MutualNearestNeighbors(), fa, fb).indices_a == Int32[1, 2]
+        @test NF.match_features(NF.MutualNearestNeighbors(; min_score = -0.6f0), fa, fb).indices_a == Int32[1, 2]
+        @test NF.match_features(NF.MutualNearestNeighbors(; min_score = -0.2f0), fa, fb).indices_a == Int32[2]
+        @test NF.match_features(NF.MutualNearestNeighbors(; min_score = 0.0f0), fa, fb).indices_a == Int32[2]
+        @test isempty(NF.match_features(NF.MutualNearestNeighbors(; min_score = 0.8f0), fa, fb).indices_a)
+
+        m_view = NF.SparseMatches(view(Int32[1, 2], 1:2), view(Int32[2, 1], 1:2), view(Float32[0.7f0, 0.4f0], 1:2))
+        fa_view = NF.Features(NF.ALIKEDDescriptor(), view(k_ab, :, :), ones(Float32, 2), da, (16, 16))
+        gathered = NF._gather_pipeline_coordinates(fa_view, fa_view, m_view)
+        @test gathered.keypoints_a == Float32[1 2; 3 4]
+        @test gathered.keypoints_b == Float32[2 1; 4 3]
+        @test gathered.scores == Float32[0.7f0, 0.4f0]
+
+        for px in (
+            ImageCore.RGBA{ImageCore.N0f8}(0.2, 0.4, 0.6, 0.8),
+            ImageCore.ARGB{ImageCore.N0f8}(0.2, 0.4, 0.6, 0.8),
+            ImageCore.BGR{ImageCore.N0f8}(0.6, 0.4, 0.2),
+        )
+            t_rgb = NF.ImageTensor(fill(px, 4, 5))
+            @test t_rgb.layout === :HWC && size(t_rgb.data) == (4, 5, 3)
+        end
+        t_ga = NF.ImageTensor(fill(ImageCore.GrayA{ImageCore.N0f8}(0.5, 0.3), 4, 5))
+        @test t_ga.layout === :HW && size(t_ga.data) == (4, 5)
+
+        x_gs = ones(Float32, 6, 6, 2, 1)
+        g_bad = Float32[NaN32 Inf32 -Inf32 1.0f30; 0.0f0 0.0f0 0.0f0 1.0f30]
+        out_gs = fill(9.0f0, 2, 4)
+        for mode in (:nearest, :bilinear, :bicubic)
+            NF.grid_sample_2d!(out_gs, x_gs, g_bad, 1; mode = mode)
+            @test all(iszero, out_gs)
+        end
+
+        @test fieldnames(NF._TinyRoMaEncoding) == (:b2_1, :feats)
+    end
 end

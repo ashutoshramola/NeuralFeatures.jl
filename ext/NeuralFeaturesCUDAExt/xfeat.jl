@@ -75,11 +75,8 @@ function _to_cuda_weights(
     )
 end
 
-function _select_cuda_device!(ctx::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend})
-    CUDA.functional() || error("CUDA is not functional on this host.")
-    cuDNN.functional() || error("cuDNN is not functional on this host.")
-    CUDA.device!(ctx.backend.device)
-    return nothing
+function _select_cuda_device!(f::F, ctx::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend}) where {F}
+    return _with_cuda_context(f, ctx)
 end
 
 function prepare_xfeat_cuda(
@@ -87,14 +84,15 @@ function prepare_xfeat_cuda(
     context::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend,P},
     cpu_weights::NeuralFeatures.XFeatCPUWeights,
 ) where {P<:NeuralFeatures.AbstractPrecision}
-    _select_cuda_device!(context)
-    T, pedantic = _cuda_precision_config(P)
-    weights = _to_cuda_weights(cpu_weights, T; pedantic = pedantic)
-    return NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}}(
-        spec,
-        context,
-        weights,
-    )
+    return _with_cuda_context(context) do
+        T, pedantic = _cuda_precision_config(P)
+        weights = _to_cuda_weights(cpu_weights, T; pedantic = pedantic)
+        NeuralFeatures.PreparedModel{NeuralFeatures.XFeat,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}}(
+            spec,
+            context,
+            weights,
+        )
+    end
 end
 
 function prepare_xfeatstar_cuda(
@@ -102,14 +100,15 @@ function prepare_xfeatstar_cuda(
     context::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend,P},
     cpu_weights::NeuralFeatures.XFeatCPUWeights,
 ) where {P<:NeuralFeatures.AbstractPrecision}
-    _select_cuda_device!(context)
-    T, pedantic = _cuda_precision_config(P)
-    weights = _to_cuda_weights(cpu_weights, T; pedantic = pedantic)
-    return NeuralFeatures.PreparedModel{NeuralFeatures.XFeatStar,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}}(
-        spec,
-        context,
-        weights,
-    )
+    return _with_cuda_context(context) do
+        T, pedantic = _cuda_precision_config(P)
+        weights = _to_cuda_weights(cpu_weights, T; pedantic = pedantic)
+        NeuralFeatures.PreparedModel{NeuralFeatures.XFeatStar,NeuralFeatures.CUDABackend,P,XFeatCUDAWeights{T}}(
+            spec,
+            context,
+            weights,
+        )
+    end
 end
 
 mutable struct XFeatCUDAWorkspace{T<:Union{Float32,Float16}} <: NeuralFeatures.AbstractWorkspace
@@ -184,7 +183,7 @@ function xfeat_cuda_workspace(
     width::Int,
     batch::Int,
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
-    CUDA.device!(model.context.backend.device)
+    return CUDA.device!(model.context.backend.device) do
     wp = 32 * fld(width, 32)
     hp = 32 * fld(height, 32)
     (wp > 0 && hp > 0) || throw(ArgumentError("Input image dimensions ($height, $width) must be >= 32×32"))
@@ -269,6 +268,7 @@ function xfeat_cuda_workspace(
         CUDA.CuVector{Int32}(undef, 1),
         Threads.Atomic{Bool}(false),
     )
+    end
 end
 
 @inline function _with_cuda_lease(f::F, ws::XFeatCUDAWorkspace) where {F}
@@ -276,8 +276,9 @@ end
         throw(ErrorException("XFeatCUDAWorkspace is already leased by another active call."))
     end
     try
-        CUDA.device!(ws.device)
-        return f(ws)
+        return CUDA.device!(ws.device) do
+            f(ws)
+        end
     finally
         ws.in_use[] = false
     end
@@ -425,7 +426,7 @@ function _gather_sparse_kernel!(
 end
 
 function _xfeat_cuda_input_gpu(ws::XFeatCUDAWorkspace, img_in::CUDA.CuArray{Float32,4})
-    return img_in
+    return _cuda_check_device(img_in, ws.device, "XFeat input tensor")
 end
 
 function _xfeat_cuda_input_gpu(ws::XFeatCUDAWorkspace, img_in::Array{Float32,4})
@@ -589,10 +590,21 @@ function match_features_cuda(
 ) where {F<:NeuralFeatures.DescriptorFamily}
     size(features_a.descriptors, 1) == size(features_b.descriptors, 1) ||
         throw(DimensionMismatch("descriptor widths differ"))
-    da = features_a.descriptors isa CUDA.CuMatrix{Float32} ? features_a.descriptors : CUDA.CuMatrix{Float32}(features_a.descriptors)
-    db = features_b.descriptors isa CUDA.CuMatrix{Float32} ? features_b.descriptors : CUDA.CuMatrix{Float32}(features_b.descriptors)
-    idx_a, idx_b, scores = cuda_mnn_striped(da, db; min_score = matcher.min_score)
-    return NeuralFeatures.SparseMatches(idx_a, idx_b, scores)
+    dev = if features_a.descriptors isa CUDA.AnyCuArray && features_b.descriptors isa CUDA.AnyCuArray
+        d = _cuda_device_id(features_a.descriptors)
+        _cuda_check_device(features_b.descriptors, d, "MutualNearestNeighbors second descriptor matrix")
+        d
+    elseif features_a.descriptors isa CUDA.AnyCuArray
+        _cuda_device_id(features_a.descriptors)
+    else
+        _cuda_device_id(features_b.descriptors)
+    end
+    return CUDA.device!(dev) do
+        da = features_a.descriptors isa CUDA.DenseCuMatrix{Float32} ? features_a.descriptors : CUDA.CuMatrix{Float32}(features_a.descriptors)
+        db = features_b.descriptors isa CUDA.DenseCuMatrix{Float32} ? features_b.descriptors : CUDA.CuMatrix{Float32}(features_b.descriptors)
+        idx_a, idx_b, scores = cuda_mnn_striped(da, db; min_score = matcher.min_score)
+        NeuralFeatures.SparseMatches(idx_a, idx_b, scores)
+    end
 end
 
 function _gather_matched_coords_kernel!(pts_a, pts_b, kpts_a, kpts_b, idx_a, idx_b, n::Int)
@@ -840,15 +852,17 @@ function match_images_xfeatstar_cuda(
     img_a_in::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
     img_b_in::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
-    _select_cuda_device!(matcher.context)
-    a = _xfeat_extract_dense_cuda(matcher, img_a_in)
-    b = _xfeat_extract_dense_cuda(matcher, img_b_in)
-    return _xfeat_match_dense_cuda(matcher, a, b)
+    return _with_cuda_context(matcher.context) do
+        a = _xfeat_extract_dense_cuda(matcher, img_a_in)
+        b = _xfeat_extract_dense_cuda(matcher, img_b_in)
+        _xfeat_match_dense_cuda(matcher, a, b)
+    end
 end
 
 function _xfeat_extract_dense_cuda(matcher, input)
     weights = matcher.weights
     ctx = matcher.context
+    input isa CUDA.AnyCuArray && _cuda_check_device(input, ctx.backend.device, "XFeatStar input tensor")
     img = input isa CUDA.CuArray{Float32,4} ? input : CUDA.CuArray(input)
     if matcher.spec.multiscale
         k1, k2 = NeuralFeatures._xfeat_multiscale_budgets(matcher.spec.top_k)
@@ -1017,8 +1031,9 @@ end
         throw(ErrorException("XFeatStarCUDAWorkspace is already leased by another active call."))
     end
     try
-        CUDA.device!(ws.device)
-        return f(ws)
+        return CUDA.device!(ws.device) do
+            f(ws)
+        end
     finally
         ws.in_use[] = false
     end
@@ -1055,7 +1070,7 @@ function xfeatstar_cuda_workspace(
     width::Int,
     batch::Int,
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
-    CUDA.device!(model.context.backend.device)
+    return CUDA.device!(model.context.backend.device) do
     top_k = model.spec.top_k
     multiscale = model.spec.multiscale
     if !multiscale
@@ -1105,9 +1120,11 @@ function xfeatstar_cuda_workspace(
         CUDA.CuVector{Int32}(undef, top_k),
         Threads.Atomic{Bool}(false),
     )
+    end
 end
 
-_xfeatstar_cuda_img_gpu(::CUDA.CuArray{Float32,4}, ::CUDA.CuArray{Float32,4}, img::CUDA.CuArray{Float32,4}) = img
+_xfeatstar_cuda_img_gpu(buf1::CUDA.CuArray{Float32,4}, ::CUDA.CuArray{Float32,4}, img::CUDA.CuArray{Float32,4}) =
+    _cuda_check_device(img, _cuda_device_id(buf1), "XFeatStar input tensor")
 
 function _xfeatstar_cuda_img_gpu(buf1::CUDA.CuArray{Float32,4}, buf3::CUDA.CuArray{Float32,4}, img::Array{Float32,4})
     c = size(img, 3)

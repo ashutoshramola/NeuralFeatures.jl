@@ -42,19 +42,20 @@ function prepare_superpoint_cuda(
     context::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend,P},
     cpu_weights::NeuralFeatures.SuperPointCPUWeights,
 ) where {P<:NeuralFeatures.AbstractPrecision}
-    _select_cuda_device!(context)
-    T, pedantic = _cuda_precision_config(P)
-    weights = _to_superpoint_cuda_weights(cpu_weights, T; pedantic = pedantic)
-    return NeuralFeatures.PreparedModel{
-        NeuralFeatures.SuperPoint,
-        NeuralFeatures.CUDABackend,
-        P,
-        SuperPointCUDAWeights{T},
-    }(
-        spec,
-        context,
-        weights,
-    )
+    return _with_cuda_context(context) do
+        T, pedantic = _cuda_precision_config(P)
+        weights = _to_superpoint_cuda_weights(cpu_weights, T; pedantic = pedantic)
+        NeuralFeatures.PreparedModel{
+            NeuralFeatures.SuperPoint,
+            NeuralFeatures.CUDABackend,
+            P,
+            SuperPointCUDAWeights{T},
+        }(
+            spec,
+            context,
+            weights,
+        )
+    end
 end
 
 mutable struct SuperPointCUDAWorkspace{T<:Union{Float32,Float16}} <: NeuralFeatures.AbstractWorkspace
@@ -108,8 +109,7 @@ function superpoint_cuda_workspace(
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     height >= 8 && width >= 8 || throw(ArgumentError("SuperPoint requires height and width >= 8, got ($height, $width)"))
     batch == 1 || throw(ArgumentError("SuperPoint batch > 1 is not yet enabled (got batch=$batch)"))
-    CUDA.device!(model.context.backend.device)
-
+    CUDA.device!(model.context.backend.device) do
     w2, h2 = width ÷ 2, height ÷ 2
     w4, h4 = w2 ÷ 2, h2 ÷ 2
     w8, h8 = w4 ÷ 2, h4 ÷ 2
@@ -164,6 +164,7 @@ function superpoint_cuda_workspace(
         CUDA.CuMatrix{Float32}(undef, 2, max_sel),
         Threads.Atomic{Bool}(false),
     )
+    end
 end
 
 @inline function _with_sp_cuda_lease(f::F, ws::SuperPointCUDAWorkspace) where {F}
@@ -171,8 +172,9 @@ end
         throw(ErrorException("SuperPointCUDAWorkspace is already leased by another active call."))
     end
     try
-        CUDA.device!(ws.device)
-        return f(ws)
+        return CUDA.device!(ws.device) do
+            f(ws)
+        end
     finally
         ws.in_use[] = false
     end
@@ -276,7 +278,7 @@ function _sp_gather_kpts_kernel!(
 end
 
 function _sp_input_gpu(ws::SuperPointCUDAWorkspace, img_in::CUDA.CuArray{Float32,4})
-    return img_in
+    return _cuda_check_device(img_in, ws.device, "SuperPoint input tensor")
 end
 
 function _sp_input_gpu(ws::SuperPointCUDAWorkspace, img_in::Array{Float32,4})

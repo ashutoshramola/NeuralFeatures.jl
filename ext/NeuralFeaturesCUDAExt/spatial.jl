@@ -332,7 +332,21 @@ end
     return 0.0f0
 end
 
+@inline function _cuda_grid_coord_oob(x, u::Float32, v::Float32, pad::Int)
+    return !(isfinite(u) && isfinite(v)) ||
+           u < -Float32(pad) || u > Float32(size(x, 1)) + Float32(pad - 1) ||
+           v < -Float32(pad) || v > Float32(size(x, 2)) + Float32(pad - 1)
+end
+
+@inline function _cuda_grid_zero!(out, j::Int)
+    @inbounds for c in axes(out, 1)
+        out[c, j] = 0.0f0
+    end
+    return nothing
+end
+
 @inline function _cuda_grid_point!(out, x, j::Int, bi::Int, u::Float32, v::Float32, ::Val{:nearest})
+    _cuda_grid_coord_oob(x, u, v, 2) && return _cuda_grid_zero!(out, j)
     # Base round on floating-point device values uses nearest-even.
     ix = unsafe_trunc(Int, round(u, RoundNearest))
     iy = unsafe_trunc(Int, round(v, RoundNearest))
@@ -343,6 +357,7 @@ end
 end
 
 @inline function _cuda_grid_point!(out, x, j::Int, bi::Int, u::Float32, v::Float32, ::Val{:bilinear})
+    _cuda_grid_coord_oob(x, u, v, 2) && return _cuda_grid_zero!(out, j)
     x0 = unsafe_trunc(Int, floor(u))
     y0 = unsafe_trunc(Int, floor(v))
     tx, ty = u - Float32(x0), v - Float32(y0)
@@ -368,6 +383,7 @@ end
 end
 
 @inline function _cuda_grid_point!(out, x, j::Int, bi::Int, u::Float32, v::Float32, ::Val{:bicubic})
+    _cuda_grid_coord_oob(x, u, v, 3) && return _cuda_grid_zero!(out, j)
     x0 = unsafe_trunc(Int, floor(u))
     y0 = unsafe_trunc(Int, floor(v))
     tx, ty = u - Float32(x0), v - Float32(y0)

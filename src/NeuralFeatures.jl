@@ -128,4 +128,22 @@ include("models/adaptive.jl")
 include("models/multiscale.jl")
 include("models/cache.jl")
 
+function __init__()
+    for team in (
+        _CONV3_ROWS,
+        _INSTANCENORM_PLANES,
+        _L2_CHANNEL_ROWS,
+        _ROMA_BICUBIC_ROWS,
+        _ROMA_DEPTHWISE_ROWS,
+        _ROMA_CORR_ROWS,
+        _ROMA_PACK_ROWS,
+        _MAXPOOL5_ROWS,
+        _RESIZE_ROWS,
+        _KEYPOINT_HEATMAP_ROWS,
+    )
+        _cpu_reset_rows!(team)
+    end
+    return nothing
+end
+
 end

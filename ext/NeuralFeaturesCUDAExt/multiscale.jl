@@ -84,6 +84,8 @@ function NeuralFeatures.match_images(
 )::_AdaptiveCUDAResult
     return CUDA.device!(model.context.backend.device) do
         a, b = _phase5_cuda_input(image_a), _phase5_cuda_input(image_b)
+        _cuda_check_device(a, model.context.backend.device, "MultiScaleMatcher image A")
+        _cuda_check_device(b, model.context.backend.device, "MultiScaleMatcher image B")
         ws = _multiscale_cuda_workspace(model, (size(a, 2), size(a, 1)), (size(b, 2), size(b, 1)))
         _adaptive_cuda_result(NeuralFeatures._multiscale_run!(ws, model, a, b), model.context.backend)
     end
@@ -97,6 +99,8 @@ function NeuralFeatures.match_images!(
     ws.device == model.context.backend.device || throw(ArgumentError("workspace resides on a different CUDA device"))
     return CUDA.device!(ws.device) do
         a, b = _phase5_cuda_input(image_a), _phase5_cuda_input(image_b)
+        _cuda_check_device(a, ws.device, "MultiScaleMatcher image A")
+        _cuda_check_device(b, ws.device, "MultiScaleMatcher image B")
         _adaptive_cuda_result(NeuralFeatures._multiscale_run!(ws, model, a, b), model.context.backend)
     end
 end

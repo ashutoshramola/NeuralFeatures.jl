@@ -112,6 +112,12 @@ end
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._check_xfeatstar_workspace(NeuralFeatures.XFeatStar(), 64, 80, 1)
         JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures.to_host(fa_al)
         JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures.to_host(fa_al)
+        sm_al = NeuralFeatures.SparseMatches(Int32[1, 2], Int32[2, 1], Float32[0.9f0, 0.8f0])
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._gather_pipeline_coordinates_cpu(fa_al, fb_al, sm_al)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._gather_pipeline_coordinates_cpu(fa_al, fb_al, sm_al)
+        jet_team = NeuralFeatures._CPUStaticRows((lo, hi) -> nothing, ())
+        JET.@test_call target_modules=(NeuralFeatures,) NeuralFeatures._cpu_reset_rows!(jet_team)
+        JET.@test_opt target_modules=(NeuralFeatures,) NeuralFeatures._cpu_reset_rows!(jet_team)
     end
 
     @testset "CPU Operators JET Analysis" begin

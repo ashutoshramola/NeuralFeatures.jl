@@ -5,7 +5,7 @@ end
 @inline function _is_mutual(candidate::Int32, i::Int, argmax_b::AbstractVector{Int32},
                             score::Float32, min_score::Float32)
     return candidate != 0 && (@inbounds argmax_b[candidate]) == i &&
-           (!(min_score > 0.0f0) || score > min_score)
+           (min_score <= -1.0f0 || score > min_score)
 end
 
 function mnn_tiled!(idx_a::Vector{Int32}, idx_b::Vector{Int32}, scores::Vector{Float32},
@@ -13,6 +13,7 @@ function mnn_tiled!(idx_a::Vector{Int32}, idx_b::Vector{Int32}, scores::Vector{F
                     scratch::Vector{Float32}; min_score::Float32=-1.0f0,
                     tile_a::Int=256, tile_b::Int=256)
     Base.require_one_based_indexing(desc_a, desc_b)
+    isfinite(min_score) || throw(ArgumentError("min_score must be finite, got $min_score"))
     D, M = size(desc_a)
     Db, N = size(desc_b)
     (M == 0 || N == 0) && return 0

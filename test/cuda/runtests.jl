@@ -1116,6 +1116,66 @@ end
             end
         end
     end
+
+    @testset "v0.2.2 CUDA Dispatch, MNN Thresholds, NaN Safety & ImageCore" begin
+        CUDA.allowscalar(false)
+        prev_dev = CUDA.device()
+        k_host = Float32[1 2 3 4; 5 6 7 8]
+        d_host = Float32[1 0 0 0; 0 1 0 0]
+        fa_view = NeuralFeatures.Features(NeuralFeatures.ALIKEDDescriptor(), view(k_host, :, :), ones(Float32, 4), d_host, (16, 16))
+        m_view = NeuralFeatures.SparseMatches(view(Int32[1, 3], 1:2), view(Int32[2, 4], 1:2), view(Float32[0.8f0, 0.6f0], 1:2))
+        cm_host = NeuralFeatures._gather_pipeline_coordinates(fa_view, fa_view, m_view)
+        @test cm_host.keypoints_a isa Matrix{Float32}
+        @test cm_host.scores isa Vector{Float32}
+        @test cm_host.keypoints_a == Float32[1 3; 5 7] && cm_host.keypoints_b == Float32[2 4; 6 8]
+
+        k_gpu = CUDA.CuArray(k_host)
+        idx_gpu = CUDA.CuArray(Int32[1, 2, 3, 4])
+        scores_gpu = CUDA.CuArray(Float32[0.9f0, 0.8f0, 0.7f0, 0.6f0])
+        fa_gpu_view = NeuralFeatures.Features(NeuralFeatures.ALIKEDDescriptor(), view(k_gpu, :, 1:4), CUDA.ones(Float32, 4), CUDA.CuArray(d_host), (16, 16))
+        m_gpu_strided = NeuralFeatures.SparseMatches(view(idx_gpu, 1:2:4), view(idx_gpu, 2:2:4), view(scores_gpu, 1:2:4))
+        cm_gpu = NeuralFeatures._gather_pipeline_coordinates(fa_gpu_view, fa_gpu_view, m_gpu_strided)
+        @test cm_gpu.keypoints_a isa CUDA.CuMatrix{Float32}
+        @test cm_gpu.scores isa CUDA.CuVector{Float32}
+        @test Array(cm_gpu.keypoints_a) == Float32[1 3; 5 7]
+        @test Array(cm_gpu.keypoints_b) == Float32[2 4; 6 8]
+        @test Array(cm_gpu.scores) == Float32[0.9f0, 0.7f0]
+        @test_throws ArgumentError NeuralFeatures._gather_pipeline_coordinates(fa_view, fa_gpu_view, m_gpu_strided)
+
+        da_g = CUDA.CuArray(Float32[1 0; 0 1])
+        db_g = CUDA.CuArray(Float32[-0.5f0 -0.9f0; -0.9f0 0.5f0])
+        fa_mnn = NeuralFeatures.Features(NeuralFeatures.XFeatDescriptor(), CUDA.CuArray(Float32[1 2; 3 4]), CUDA.ones(Float32, 2), da_g, (16, 16))
+        fb_mnn = NeuralFeatures.Features(NeuralFeatures.XFeatDescriptor(), CUDA.CuArray(Float32[1 2; 3 4]), CUDA.ones(Float32, 2), db_g, (16, 16))
+        @test Array(match_features(NeuralFeatures.MutualNearestNeighbors(), fa_mnn, fb_mnn).indices_a) == Int32[1, 2]
+        @test Array(match_features(NeuralFeatures.MutualNearestNeighbors(; min_score = -0.6f0), fa_mnn, fb_mnn).indices_a) == Int32[1, 2]
+        @test Array(match_features(NeuralFeatures.MutualNearestNeighbors(; min_score = -0.2f0), fa_mnn, fb_mnn).indices_a) == Int32[2]
+        @test Array(match_features(NeuralFeatures.MutualNearestNeighbors(; min_score = 0.0f0), fa_mnn, fb_mnn).indices_a) == Int32[2]
+        @test_throws ArgumentError NeuralFeatures._cuda_ext().cuda_mnn_striped(da_g, db_g; min_score = NaN32)
+
+        xg = CUDA.ones(Float32, 6, 6, 2, 1)
+        gg = CUDA.CuArray(Float32[NaN32 Inf32 -Inf32 1.0f30; 0.0f0 0.0f0 0.0f0 1.0f30])
+        og = CUDA.fill(9.0f0, 2, 4)
+        for mode in (:nearest, :bilinear, :bicubic)
+            NeuralFeatures._cuda_ext().cuda_grid_sample_2d!(og, xg, gg, 1; mode = mode)
+            @test all(iszero, Array(og))
+        end
+
+        rgba_it = NeuralFeatures.ImageTensor(fill(ImageCore.RGBA{ImageCore.N0f8}(0.25, 0.5, 0.75, 0.5), 8, 8))
+        graya_it = NeuralFeatures.ImageTensor(fill(ImageCore.GrayA{ImageCore.N0f8}(0.5, 0.25), 8, 8))
+        @test rgba_it.layout === :HWC && size(rgba_it.data) == (8, 8, 3)
+        @test graya_it.layout === :HW && size(graya_it.data) == (8, 8)
+
+        if isfile(paths.aliked)
+            ctx_d = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = 0))
+            al_nan = prepare(NeuralFeatures.ALIKED(; detection_threshold = 0.0f0, max_keypoints = 16); context = ctx_d, checkpoint_path = paths.aliked)
+            nan_img = fill(0.3f0, 64, 64, 3)
+            nan_img[10, 10, 1] = NaN32
+            feats_nan = NeuralFeatures.to_host(extract(al_nan, NeuralFeatures.ImageTensor(nan_img, :HWC)))
+            @test size(feats_nan.keypoints, 2) <= 16
+            @test !any(isnan, feats_nan.keypoints)
+        end
+        @test CUDA.device() == prev_dev
+    end
 end
 
 _report_skipped_suites()

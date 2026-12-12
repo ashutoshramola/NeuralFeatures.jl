@@ -26,11 +26,9 @@ struct _LoFTREncoding{A}
     feat_f::A
 end
 
-struct _TinyRoMaEncoding{A,B}
-    b1_0::A
-    b1_2::A
-    b2_1::B
-    feats::B
+struct _TinyRoMaEncoding{A}
+    b2_1::A
+    feats::A
 end
 
 struct _RoMaEncoding{A,P}
@@ -49,7 +47,7 @@ function _encoding_type(model::PreparedModel{<:FeaturePipeline,CPU})
 end
 _encoding_type(::PreparedModel{XFeatStar,CPU}) = _XFeatStarEncoding{Matrix{Float32},Vector{Float32}}
 _encoding_type(::PreparedModel{LoFTR,CPU}) = _LoFTREncoding{Array{Float32,4}}
-_encoding_type(::PreparedModel{TinyRoMa,CPU}) = _TinyRoMaEncoding{Array{Float32,4},Array{Float32,4}}
+_encoding_type(::PreparedModel{TinyRoMa,CPU}) = _TinyRoMaEncoding{Array{Float32,4}}
 _encoding_type(::PreparedModel{RoMa,CPU}) = _RoMaEncoding{Array{Float32,4},RoMaPyramidCPU}
 
 function _encoding_size(image)
@@ -86,7 +84,7 @@ end
 function _encode_cpu(model::PreparedModel{TinyRoMa,CPU}, img::Array{Float32,4}, hw)
     bb = TinyRoMaBackboneCPU(hw...)
     _tiny_roma_backbone_cpu!(bb, model.weights, img, Float32[])
-    return _TinyRoMaEncoding(bb.b1_0, bb.b1_2, bb.b2_1, bb.feats)
+    return _TinyRoMaEncoding(bb.b2_1, bb.feats)
 end
 
 function _roma_cache_dino_cpu(w::Int, h::Int, scratch::Vector{Float32})
@@ -165,8 +163,6 @@ function _load_loftr_encoding!(fpn, data::_LoFTREncoding)
 end
 
 function _load_tiny_roma_encoding!(bb::TinyRoMaBackboneCPU, data::_TinyRoMaEncoding)
-    copyto!(bb.b1_0, data.b1_0)
-    copyto!(bb.b1_2, data.b1_2)
     copyto!(bb.b2_1, data.b2_1)
     copyto!(bb.feats, data.feats)
     return nothing

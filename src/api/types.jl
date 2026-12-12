@@ -65,7 +65,7 @@ struct XFeat <: AbstractExtractorSpec
     function XFeat(; top_k::Int = 4096, detection_threshold::Real = 0.05f0)
         top_k > 0 || throw(ArgumentError("top_k must be positive, got $top_k"))
         thresh = Float32(detection_threshold)
-        thresh >= 0.0f0 || throw(ArgumentError("detection_threshold must be >= 0, got $thresh"))
+        isfinite(thresh) && thresh >= 0.0f0 || throw(ArgumentError("detection_threshold must be finite and >= 0, got $thresh"))
         return new(top_k, thresh)
     end
 end
@@ -99,7 +99,9 @@ struct ALIKED <: AbstractExtractorSpec
     function ALIKED(; variant::Symbol = :n16, max_keypoints::Int = 4096, detection_threshold::Real = 0.2f0)
         variant in (:t16, :n16, :n16rot, :n32) || throw(ArgumentError("Unsupported ALIKED variant: $variant"))
         max_keypoints > 0 || throw(ArgumentError("max_keypoints must be positive, got $max_keypoints"))
-        return new(variant, max_keypoints, Float32(detection_threshold))
+        thresh = Float32(detection_threshold)
+        isfinite(thresh) || throw(ArgumentError("detection_threshold must be finite, got $thresh"))
+        return new(variant, max_keypoints, thresh)
     end
 end
 
@@ -114,8 +116,10 @@ struct SuperPoint <: AbstractExtractorSpec
     nms_radius::Int
     function SuperPoint(; max_keypoints::Int = 2048, keypoint_threshold::Real = 0.005f0, nms_radius::Int = 4)
         max_keypoints > 0 || throw(ArgumentError("max_keypoints must be positive, got $max_keypoints"))
+        thresh = Float32(keypoint_threshold)
+        isfinite(thresh) && thresh >= 0.0f0 || throw(ArgumentError("keypoint_threshold must be finite and >= 0, got $thresh"))
         nms_radius >= 0 || throw(ArgumentError("nms_radius must be >= 0, got $nms_radius"))
-        return new(max_keypoints, Float32(keypoint_threshold), nms_radius)
+        return new(max_keypoints, thresh, nms_radius)
     end
 end
 
@@ -136,7 +140,12 @@ struct LightGlue <: AbstractFeatureMatcherSpec
         filter_threshold::Real = 0.1f0,
     )
         features in (:aliked, :superpoint) || throw(ArgumentError("Unsupported LightGlue feature family: $features"))
-        return new(features, Float32(depth_confidence), Float32(width_confidence), Float32(filter_threshold))
+        dc = Float32(depth_confidence)
+        wc = Float32(width_confidence)
+        ft = Float32(filter_threshold)
+        isfinite(dc) && isfinite(wc) && isfinite(ft) ||
+            throw(ArgumentError("LightGlue thresholds must be finite, got ($dc, $wc, $ft)"))
+        return new(features, dc, wc, ft)
     end
 end
 
@@ -144,11 +153,17 @@ end
     MutualNearestNeighbors(; min_score::Float32 = -1.0f0)
 
 Specification for exact mutual nearest neighbor descriptor matching.
+
+`min_score` must be finite in `[-1, 1]`; `-1.0f0` disables score filtering, and
+values in `(-1, 1]` keep mutual matches with cosine similarity `> min_score`.
 """
 struct MutualNearestNeighbors <: AbstractFeatureMatcherSpec
     min_score::Float32
     function MutualNearestNeighbors(; min_score::Real = -1.0f0)
-        return new(Float32(min_score))
+        ms = Float32(min_score)
+        isfinite(ms) && -1.0f0 <= ms <= 1.0f0 ||
+            throw(ArgumentError("min_score must be finite and in [-1, 1], got $ms"))
+        return new(ms)
     end
 end
 
@@ -162,7 +177,10 @@ struct LoFTR <: AbstractImageMatcherSpec
     match_threshold::Float32
     function LoFTR(; variant::Symbol = :outdoor, match_threshold::Real = 0.2f0)
         variant in (:outdoor, :indoor) || throw(ArgumentError("Unsupported LoFTR variant: $variant"))
-        return new(variant, Float32(match_threshold))
+        thresh = Float32(match_threshold)
+        isfinite(thresh) && 0.0f0 <= thresh <= 1.0f0 ||
+            throw(ArgumentError("match_threshold must be finite and in [0, 1], got $thresh"))
+        return new(variant, thresh)
     end
 end
 
@@ -176,7 +194,10 @@ struct EfficientLoFTR <: AbstractImageMatcherSpec
     match_threshold::Float32
     function EfficientLoFTR(; variant::Symbol = :outdoor, match_threshold::Real = 0.2f0)
         variant in (:outdoor, :indoor) || throw(ArgumentError("Unsupported EfficientLoFTR variant: $variant"))
-        return new(variant, Float32(match_threshold))
+        thresh = Float32(match_threshold)
+        isfinite(thresh) && 0.0f0 <= thresh <= 1.0f0 ||
+            throw(ArgumentError("match_threshold must be finite and in [0, 1], got $thresh"))
+        return new(variant, thresh)
     end
 end
 

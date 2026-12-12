@@ -170,19 +170,20 @@ function prepare_roma_cuda(
     context::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend,P},
     cpu_weights::NeuralFeatures.RoMaCPUWeights,
 ) where {P<:NeuralFeatures.AbstractPrecision}
-    _select_cuda_device!(context)
-    T, pedantic = _cuda_precision_config(P)
-    weights = _to_roma_cuda_weights(cpu_weights, T; pedantic = pedantic)
-    return NeuralFeatures.PreparedModel{
-        NeuralFeatures.RoMa,
-        NeuralFeatures.CUDABackend,
-        P,
-        typeof(weights),
-    }(
-        spec,
-        context,
-        weights,
-    )
+    return _with_cuda_context(context) do
+        T, pedantic = _cuda_precision_config(P)
+        weights = _to_roma_cuda_weights(cpu_weights, T; pedantic = pedantic)
+        NeuralFeatures.PreparedModel{
+            NeuralFeatures.RoMa,
+            NeuralFeatures.CUDABackend,
+            P,
+            typeof(weights),
+        }(
+            spec,
+            context,
+            weights,
+        )
+    end
 end
 
 function _roma_pool_view(pool::CUDA.CuVector{S}, w::Int, h::Int, c::Int) where {S}
@@ -376,7 +377,7 @@ function roma_cuda_workspace(
     (height_a > 0 && width_a > 0 && height_b > 0 && width_b > 0) ||
         throw(ArgumentError("RoMa image dimensions must be positive"))
     spec = model.spec
-    CUDA.device!(model.context.backend.device)
+    return CUDA.device!(model.context.backend.device) do
     hc, wc = spec.coarse_size
     hu, wu = spec.upsample ? spec.upsample_size : spec.coarse_size
     wp, hp = wc ÷ 14, hc ÷ 14
@@ -517,6 +518,7 @@ function roma_cuda_workspace(
         CUDA.CuArray{Float32,4}(undef, wu, hu, 1, 1),
         Threads.Atomic{Bool}(false),
     )
+    end
 end
 
 @inline function _with_roma_cuda_lease(f::F, ws::RoMaCUDAWorkspace) where {F}
@@ -524,8 +526,9 @@ end
         throw(ErrorException("RoMaCUDAWorkspace is already leased by another active call."))
     end
     try
-        CUDA.device!(ws.device)
-        return f(ws)
+        return CUDA.device!(ws.device) do
+            f(ws)
+        end
     finally
         ws.in_use[] = false
     end
@@ -543,7 +546,8 @@ function _roma_input_gpu(img3::CUDA.CuArray{Float32,4}, img1::CUDA.CuArray{Float
         return CUDA.CuArray(img)
     end
 end
-_roma_input_gpu(::CUDA.CuArray{Float32,4}, ::CUDA.CuArray{Float32,4}, img::CUDA.CuArray{Float32,4}) = img
+_roma_input_gpu(img3::CUDA.CuArray{Float32,4}, ::CUDA.CuArray{Float32,4}, img::CUDA.CuArray{Float32,4}) =
+    _cuda_check_device(img, _cuda_device_id(img3), "RoMa input tensor")
 
 function _cuda_roma_imagenet_normalize_kernel!(dst, W::Int, H::Int)
     i = _cuda_operator_index()

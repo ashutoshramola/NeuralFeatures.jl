@@ -10,7 +10,7 @@ NeuralFeatures._encoding_type(::NeuralFeatures.PreparedModel{NeuralFeatures.LoFT
     NeuralFeatures._LoFTREncoding{_Phase5CuArray{T,4}}
 
 NeuralFeatures._encoding_type(::NeuralFeatures.PreparedModel{NeuralFeatures.TinyRoMa,NeuralFeatures.CUDABackend,P,TinyRoMaCUDAWeights{T}}) where {P,T} =
-    NeuralFeatures._TinyRoMaEncoding{_Phase5CuArray{T,4},_Phase5CuArray{Float32,4}}
+    NeuralFeatures._TinyRoMaEncoding{_Phase5CuArray{Float32,4}}
 
 NeuralFeatures._encoding_type(::NeuralFeatures.PreparedModel{NeuralFeatures.RoMa,NeuralFeatures.CUDABackend}) =
     NeuralFeatures._RoMaEncoding{_Phase5CuArray{Float32,4},RoMaPyramidCUDA}
@@ -35,7 +35,7 @@ end
 function _encode_cuda(model::NeuralFeatures.PreparedModel{NeuralFeatures.TinyRoMa,B,P,TinyRoMaCUDAWeights{T}}, img, hw) where {B,P,T}
     bb = TinyRoMaBackboneCUDA(T, hw...)
     _tiny_roma_backbone_cuda!(bb, model.weights, img)
-    return NeuralFeatures._TinyRoMaEncoding(bb.b1_0, bb.b1_2, bb.b2_1_f32, bb.feats_f32)
+    return NeuralFeatures._TinyRoMaEncoding(bb.b2_1_f32, bb.feats_f32)
 end
 
 function _roma_cache_dino_cuda(::Type{T}, w::Int, h::Int) where {T}
@@ -88,6 +88,7 @@ function NeuralFeatures.encode_image(
     D = NeuralFeatures._encoding_type(model)
     return CUDA.device!(model.context.backend.device) do
         img = _phase5_cuda_input(image)
+        _cuda_check_device(img, model.context.backend.device, "Encoded input tensor")
         hw = NeuralFeatures._encoding_size(img)
         data = _encode_cuda(model, img, hw)::D
         NeuralFeatures.EncodedImage(model.spec, model.context, hw, data)
@@ -126,8 +127,6 @@ function NeuralFeatures._match_encoded(
 end
 
 function _load_tiny_roma_encoding_cuda!(bb, data)
-    copyto!(bb.b1_0, data.b1_0)
-    copyto!(bb.b1_2, data.b1_2)
     copyto!(bb.b2_1_f32, data.b2_1)
     copyto!(bb.feats_f32, data.feats)
     return nothing

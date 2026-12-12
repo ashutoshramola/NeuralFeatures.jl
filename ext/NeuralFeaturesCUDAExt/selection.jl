@@ -262,7 +262,7 @@ function _cuda_mnn_mask_kernel!(mask, max_a, argmax_a, argmax_b, min_score::Floa
         @inbounds begin
             j = argmax_a[i]
             mutual = j != 0 && argmax_b[j] == i
-            mask[i] = Int32(mutual && (!(min_score > 0.0f0) || max_a[i] > min_score))
+            mask[i] = Int32(mutual && (min_score <= -1.0f0 || max_a[i] > min_score))
         end
     end
     return nothing
@@ -289,6 +289,7 @@ function cuda_mnn_striped(desc_a::CUDA.DenseCuMatrix{Float32}, desc_b::CUDA.Dens
     D == Db || throw(DimensionMismatch("descriptor widths differ"))
     max(M, N) <= typemax(Int32) || throw(ArgumentError("too many descriptors for Int32 indices"))
     stripe_b > 0 || throw(ArgumentError("match stripe width must be positive"))
+    isfinite(min_score) || throw(ArgumentError("min_score must be finite, got $min_score"))
 
     stripe_width = min(stripe_b, N)
     stripe = CUDA.CuMatrix{Float32}(undef, M, stripe_width)
@@ -339,25 +340,37 @@ function _cuda_gather_coords_kernel!(pts_a, pts_b, kpts_a, kpts_b, idx_a, idx_b,
 end
 
 function gather_coordinate_matches_cuda(
-    kpts_a::CUDA.CuMatrix{Float32},
-    kpts_b::CUDA.CuMatrix{Float32},
-    idx_a::CUDA.CuVector{Int32},
-    idx_b::CUDA.CuVector{Int32},
-    scores::CUDA.CuVector{Float32},
+    kpts_a::CUDA.AnyCuMatrix{Float32},
+    kpts_b::CUDA.AnyCuMatrix{Float32},
+    idx_a::CUDA.AnyCuVector{Int32},
+    idx_b::CUDA.AnyCuVector{Int32},
+    scores::CUDA.AnyCuVector{Float32},
 )
-    k = length(idx_a)
-    if k == 0
-        return NeuralFeatures.CoordinateMatches(
-            CUDA.CuMatrix{Float32}(undef, 2, 0),
-            CUDA.CuMatrix{Float32}(undef, 2, 0),
-            CUDA.CuVector{Float32}(undef, 0),
+    Base.require_one_based_indexing(kpts_a, kpts_b, idx_a, idx_b, scores)
+    dev = _cuda_array_device(kpts_a)
+    _cuda_array_device(kpts_b) == dev && _cuda_array_device(idx_a) == dev &&
+        _cuda_array_device(idx_b) == dev && _cuda_array_device(scores) == dev ||
+        throw(ArgumentError("Cannot mix CUDA arrays from different devices when gathering pipeline coordinates"))
+    return CUDA.device!(dev) do
+        k = length(idx_a)
+        scores_dev = scores isa CUDA.CuVector{Float32} ? scores : CUDA.CuVector{Float32}(scores)
+        if k == 0
+            return NeuralFeatures.CoordinateMatches(
+                CUDA.CuMatrix{Float32}(undef, 2, 0),
+                CUDA.CuMatrix{Float32}(undef, 2, 0),
+                scores_dev,
+            )
+        end
+        ka = kpts_a isa CUDA.DenseCuMatrix{Float32} ? kpts_a : CUDA.CuMatrix{Float32}(kpts_a)
+        kb = kpts_b isa CUDA.DenseCuMatrix{Float32} ? kpts_b : CUDA.CuMatrix{Float32}(kpts_b)
+        ia = idx_a isa CUDA.DenseCuVector{Int32} ? idx_a : CUDA.CuVector{Int32}(idx_a)
+        ib = idx_b isa CUDA.DenseCuVector{Int32} ? idx_b : CUDA.CuVector{Int32}(idx_b)
+        pts_a = CUDA.CuMatrix{Float32}(undef, 2, k)
+        pts_b = CUDA.CuMatrix{Float32}(undef, 2, k)
+        threads = _CUDA_OPERATOR_THREADS
+        CUDA.@cuda threads=threads blocks=cld(k, threads) _cuda_gather_coords_kernel!(
+            pts_a, pts_b, ka, kb, ia, ib, k
         )
+        return NeuralFeatures.CoordinateMatches(pts_a, pts_b, scores_dev)
     end
-    pts_a = CUDA.CuMatrix{Float32}(undef, 2, k)
-    pts_b = CUDA.CuMatrix{Float32}(undef, 2, k)
-    threads = _CUDA_OPERATOR_THREADS
-    CUDA.@cuda threads=threads blocks=cld(k, threads) _cuda_gather_coords_kernel!(
-        pts_a, pts_b, kpts_a, kpts_b, idx_a, idx_b, k
-    )
-    return NeuralFeatures.CoordinateMatches(pts_a, pts_b, scores)
 end

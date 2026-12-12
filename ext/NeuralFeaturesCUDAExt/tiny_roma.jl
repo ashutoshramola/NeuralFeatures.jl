@@ -45,19 +45,20 @@ function prepare_tiny_roma_cuda(
     context::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend,P},
     cpu_weights::NeuralFeatures.TinyRoMaCPUWeights,
 ) where {P<:NeuralFeatures.AbstractPrecision}
-    _select_cuda_device!(context)
-    T, pedantic = _cuda_precision_config(P)
-    weights = _to_tiny_roma_cuda_weights(cpu_weights, T; pedantic = pedantic)
-    return NeuralFeatures.PreparedModel{
-        NeuralFeatures.TinyRoMa,
-        NeuralFeatures.CUDABackend,
-        P,
-        TinyRoMaCUDAWeights{T},
-    }(
-        spec,
-        context,
-        weights,
-    )
+    return _with_cuda_context(context) do
+        T, pedantic = _cuda_precision_config(P)
+        weights = _to_tiny_roma_cuda_weights(cpu_weights, T; pedantic = pedantic)
+        NeuralFeatures.PreparedModel{
+            NeuralFeatures.TinyRoMa,
+            NeuralFeatures.CUDABackend,
+            P,
+            TinyRoMaCUDAWeights{T},
+        }(
+            spec,
+            context,
+            weights,
+        )
+    end
 end
 
 mutable struct TinyRoMaBackboneCUDA{T<:Union{Float32,Float16}}
@@ -190,7 +191,7 @@ function tiny_roma_cuda_workspace(
     batch::Int = 1,
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     batch == 1 || throw(ArgumentError("TinyRoMa batch > 1 is not yet enabled (got batch=$batch)"))
-    CUDA.device!(model.context.backend.device)
+    CUDA.device!(model.context.backend.device) do
     bb_a = TinyRoMaBackboneCUDA(T, height_a, width_a)
     bb_b = TinyRoMaBackboneCUDA(T, height_b, width_b)
     w4a, h4a = size(bb_a.b2_1, 1), size(bb_a.b2_1, 2)
@@ -229,6 +230,7 @@ function tiny_roma_cuda_workspace(
         CUDA.CuArray{Float32,4}(undef, width_a, height_a, 1, 1),
         Threads.Atomic{Bool}(false),
     )
+    end
 end
 
 @inline function _with_tiny_roma_cuda_lease(f::F, ws::TinyRoMaCUDAWorkspace) where {F}
@@ -236,15 +238,16 @@ end
         throw(ErrorException("TinyRoMaCUDAWorkspace is already leased by another active call."))
     end
     try
-        CUDA.device!(ws.device)
-        return f(ws)
+        return CUDA.device!(ws.device) do
+            f(ws)
+        end
     finally
         ws.in_use[] = false
     end
 end
 
 function _tiny_roma_input_gpu(bb::TinyRoMaBackboneCUDA, img_in::CUDA.CuArray{Float32,4})
-    return img_in
+    return _cuda_check_device(img_in, _cuda_device_id(bb.img_gpu3), "TinyRoMa input tensor")
 end
 
 function _tiny_roma_input_gpu(bb::TinyRoMaBackboneCUDA, img_in::Array{Float32,4})

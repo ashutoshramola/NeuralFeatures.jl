@@ -82,8 +82,7 @@ function _dense_matches_cuda(n::Int)
                                             CUDA.CuVector{Float32}(undef, n))
 end
 
-_dense_warp_cuda_device(arr::CUDA.CuArray) = CUDA.device(arr)
-_dense_warp_cuda_device(arr::CUDA.AnyCuArray) = _dense_warp_cuda_device(parent(arr))
+_dense_warp_cuda_device(arr::CUDA.AnyCuArray) = _cuda_array_device(arr)
 
 function sample_matches_cuda(w::NeuralFeatures.DenseWarp, n::Int, threshold::Float32)
     w.warp isa CUDA.AnyCuArray && w.confidence isa CUDA.AnyCuArray ||

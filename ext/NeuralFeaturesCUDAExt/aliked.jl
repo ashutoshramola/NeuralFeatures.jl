@@ -139,19 +139,20 @@ function prepare_aliked_cuda(
     context::NeuralFeatures.InferenceContext{NeuralFeatures.CUDABackend,P},
     cpu_weights::NeuralFeatures.ALIKEDCPUWeights,
 ) where {P<:NeuralFeatures.AbstractPrecision}
-    _select_cuda_device!(context)
-    T, pedantic = _cuda_precision_config(P)
-    weights = _to_aliked_cuda_weights(cpu_weights, T; pedantic = pedantic)
-    return NeuralFeatures.PreparedModel{
-        NeuralFeatures.ALIKED,
-        NeuralFeatures.CUDABackend,
-        P,
-        ALIKEDCUDAWeights{T},
-    }(
-        spec,
-        context,
-        weights,
-    )
+    return _with_cuda_context(context) do
+        T, pedantic = _cuda_precision_config(P)
+        weights = _to_aliked_cuda_weights(cpu_weights, T; pedantic = pedantic)
+        NeuralFeatures.PreparedModel{
+            NeuralFeatures.ALIKED,
+            NeuralFeatures.CUDABackend,
+            P,
+            ALIKEDCUDAWeights{T},
+        }(
+            spec,
+            context,
+            weights,
+        )
+    end
 end
 
 mutable struct ALIKEDCUDAWorkspace{T<:Union{Float32,Float16}} <: NeuralFeatures.AbstractWorkspace
@@ -235,8 +236,7 @@ function aliked_cuda_workspace(
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     height >= 8 && width >= 8 || throw(ArgumentError("ALIKED requires height and width >= 8, got ($height, $width)"))
     batch == 1 || throw(ArgumentError("ALIKED batch > 1 is not yet enabled (got batch=$batch)"))
-    CUDA.device!(model.context.backend.device)
-
+    CUDA.device!(model.context.backend.device) do
     w_ref = model.weights
     c1, c2, c3, c4 = w_ref.c1, w_ref.c2, w_ref.c3, w_ref.c4
     dim, K, n_pos = w_ref.dim, w_ref.K, w_ref.n_pos
@@ -323,6 +323,7 @@ function aliked_cuda_workspace(
         CUDA.CuMatrix{Float32}(undef, dim, n_pos * max_sel),
         Threads.Atomic{Bool}(false),
     )
+    end
 end
 
 @inline function _with_aliked_cuda_lease(f::F, ws::ALIKEDCUDAWorkspace) where {F}
@@ -330,15 +331,16 @@ end
         throw(ErrorException("ALIKEDCUDAWorkspace is already leased by another active call."))
     end
     try
-        CUDA.device!(ws.device)
-        return f(ws)
+        return CUDA.device!(ws.device) do
+            f(ws)
+        end
     finally
         ws.in_use[] = false
     end
 end
 
 function _aliked_input_gpu(ws::ALIKEDCUDAWorkspace, img_in::CUDA.CuArray{Float32,4})
-    return img_in
+    return _cuda_check_device(img_in, ws.device, "ALIKED input tensor")
 end
 
 function _aliked_input_gpu(ws::ALIKEDCUDAWorkspace, img_in::Array{Float32,4})
@@ -499,7 +501,8 @@ function _aliked_all_cand_kernel!(xs, ys, scores, nms_scores, w::Int, h::Int)
         @inbounds begin
             xs[i] = Int32(col)
             ys[i] = Int32(row)
-            scores[i] = nms_scores[i]
+            s = nms_scores[i]
+            scores[i] = ifelse(isfinite(s), s, -Inf32)
         end
     end
     return nothing
@@ -536,7 +539,7 @@ function _aliked_dkd_softargmax_kernel!(
                 qy = iy + dy
                 if 1 <= qx <= w && 1 <= qy <= h
                     v = score_map[qx, qy, 1, 1]
-                    if v > max_v
+                    if isfinite(v) && v > max_v
                         max_v = v
                     end
                 end
@@ -545,18 +548,29 @@ function _aliked_dkd_softargmax_kernel!(
             sum_e = 0.0f0
             sum_x = 0.0f0
             sum_y = 0.0f0
-            for dy in -nms_radius:nms_radius, dx in -nms_radius:nms_radius
-                qx = ix + dx
-                qy = iy + dy
-                s_val = (1 <= qx <= w && 1 <= qy <= h) ? score_map[qx, qy, 1, 1] : 0.0f0
-                e = exp((s_val - max_v) / 0.1f0)
-                sum_e += e
-                sum_x += Float32(dx) * e
-                sum_y += Float32(dy) * e
+            if isfinite(max_v)
+                for dy in -nms_radius:nms_radius, dx in -nms_radius:nms_radius
+                    qx = ix + dx
+                    qy = iy + dy
+                    s_val = if 1 <= qx <= w && 1 <= qy <= h
+                        raw = score_map[qx, qy, 1, 1]
+                        ifelse(isfinite(raw), raw, 0.0f0)
+                    else
+                        0.0f0
+                    end
+                    e = exp((s_val - max_v) / 0.1f0)
+                    sum_e += e
+                    sum_x += Float32(dx) * e
+                    sum_y += Float32(dy) * e
+                end
             end
 
-            px = Float32(x0) + sum_x / sum_e
-            py = Float32(y0) + sum_y / sum_e
+            px = Float32(x0)
+            py = Float32(y0)
+            if sum_e > 0.0f0 && isfinite(sum_x) && isfinite(sum_y)
+                px += sum_x / sum_e
+                py += sum_y / sum_e
+            end
             px_xy[1, i] = px
             px_xy[2, i] = py
             norm_xy[1, i] = (px / wm1) * 2.0f0 - 1.0f0
@@ -646,8 +660,10 @@ function _aliked_gather_patches_kernel!(patches, fmap, px_xy, K::Int, dim::Int, 
         i = i0 + 1
         c = c0 + 1
         @inbounds begin
-            ix = unsafe_trunc(Int, px_xy[1, i])
-            iy = unsafe_trunc(Int, px_xy[2, i])
+            px = clamp(ifelse(isfinite(px_xy[1, i]), px_xy[1, i], 0.0f0), 0.0f0, Float32(w - 1))
+            py = clamp(ifelse(isfinite(px_xy[2, i]), px_xy[2, i], 0.0f0), 0.0f0, Float32(h - 1))
+            ix = unsafe_trunc(Int, px)
+            iy = unsafe_trunc(Int, py)
             cx0 = clamp(unsafe_trunc(Int, Float32(ix) - Float32(K) * 0.5f0 + 1.0f0), 0, w - 1 - K)
             cy0 = clamp(unsafe_trunc(Int, Float32(iy) - Float32(K) * 0.5f0 + 1.0f0), 0, h - 1 - K)
             row_base = (c - 1) * (K * K)
