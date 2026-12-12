@@ -55,7 +55,13 @@ def h_to_1based(h0: np.ndarray, sx_a: float = 1.0, sy_a: float = 1.0, sx_b: floa
     return b @ h0 @ np.linalg.inv(a)
 
 
+def _validate_max_pairs(max_pairs: int | None) -> None:
+    if max_pairs is not None and max_pairs <= 0:
+        raise ValueError("--max-pairs must be positive")
+
+
 def pack_hpatches(hpatches_dir: Path, max_pairs: int | None, resize_hw: tuple[int, int] | None) -> dict[str, torch.Tensor]:
+    _validate_max_pairs(max_pairs)
     tensors: dict[str, torch.Tensor] = {}
     seqs = sorted(p for p in hpatches_dir.iterdir() if p.is_dir() and (p.name.startswith("v_") or p.name.startswith("i_")))
     idx = 0
@@ -94,6 +100,7 @@ def pack_hpatches(hpatches_dir: Path, max_pairs: int | None, resize_hw: tuple[in
 
 
 def pack_pose_csv(csv_path: Path, zero_based_intrinsics: bool, max_pairs: int | None, resize_hw: tuple[int, int] | None) -> dict[str, torch.Tensor]:
+    _validate_max_pairs(max_pairs)
     tensors: dict[str, torch.Tensor] = {}
     base_dir = csv_path.resolve().parent
     idx = 0
@@ -159,6 +166,10 @@ def main() -> None:
     parser.add_argument("--resize", type=int, nargs=2, metavar=("H", "W"), default=None, help="Optional resize height width")
     parser.add_argument("--zero-based-intrinsics", action="store_true", help="Convert 0-based cx/cy to 1-based Julia pixel centers")
     args = parser.parse_args()
+    if args.max_pairs is not None and args.max_pairs <= 0:
+        parser.error("--max-pairs must be positive")
+    if args.resize is not None and (args.resize[0] <= 0 or args.resize[1] <= 0):
+        parser.error("--resize dimensions must be positive")
 
     resize_hw = tuple(args.resize) if args.resize is not None else None
     if args.hpatches_dir is not None:

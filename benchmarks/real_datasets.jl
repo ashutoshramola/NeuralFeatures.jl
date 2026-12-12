@@ -15,6 +15,8 @@ function print_usage()
       julia --project=benchmarks benchmarks/real_datasets.jl --hpatches <hpatches_root> [--max-pairs N] [--cpu-only | --cuda-only]
       julia --project=benchmarks benchmarks/real_datasets.jl --pose-csv <manifest.csv> [--zero-based-intrinsics] [--max-pairs N] [--cpu-only | --cuda-only]
       julia --project=benchmarks benchmarks/real_datasets.jl --bundle <suite.safetensors> [--max-pairs N] [--cpu-only | --cuda-only]
+
+    Note: `--max-pairs N` caps pairs per task category (homography and pose independently when loading `--bundle`).
     """)
 end
 

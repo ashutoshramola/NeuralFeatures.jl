@@ -1,5 +1,7 @@
 """Run with the same Python environment as pack_real_dataset.py."""
 
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,6 +57,29 @@ class RealDatasetTests(unittest.TestCase):
                 expected = [[100 * w / 160, 0, (w + 1) / 2], [0, 100 * h / 128, (h + 1) / 2], [0, 0, 1]]
                 for name in ("p_01_K_a", "p_01_K_b"):
                     np.testing.assert_allclose(data[name], expected)
+
+    def test_nonpositive_max_pairs_rejected(self):
+        csv_path = self.root / "pairs.csv"
+        csv_path.write_text(
+            "img_a,img_b,fx_a,fy_a,cx_a,cy_a,fx_b,fy_b,cx_b,cy_b,"
+            "r11,r12,r13,r21,r22,r23,r31,r32,r33,tx,ty,tz\n"
+            "i_test/1.ppm,i_test/2.ppm,100,100,80.5,64.5,100,100,80.5,64.5,1,0,0,0,1,0,0,0,1,1,0,0\n",
+            encoding="utf-8",
+        )
+        script = Path(__file__).resolve().with_name("pack_real_dataset.py")
+        for bad in (0, -1):
+            with self.assertRaises(ValueError):
+                pack_hpatches(self.root, bad, None)
+            with self.assertRaises(ValueError):
+                pack_pose_csv(csv_path, False, bad, None)
+            out_path = self.root / f"bad_{bad}.safetensors"
+            proc = subprocess.run(
+                [sys.executable, str(script), "--hpatches-dir", str(self.root), "--max-pairs", str(bad), "--output", str(out_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(out_path.exists())
 
 
 if __name__ == "__main__":
