@@ -153,3 +153,18 @@ again = NF.match_cached(cache, :query, img_a, :view_b, img_b)
 ```
 
 Use stable keys to reuse an encoding across calls. A positive capacity evicts the oldest entry when full. For explicit ownership, call `NF.encode_image(model, image)` and pair snapshots with `NF.match_encoded(model, a, b)`. FeaturePipeline, XFeatStar, LoFTR, TinyRoMa, and RoMa retain per-image features on the prepared model's CPU or CUDA device.
+
+For a fixed-resolution stream, LoFTR, TinyRoMa, RoMa, and LightGlue feature pipelines can also reuse the pair-matching workspace. Each returned result owns its arrays.
+
+```julia
+model = NF.prepare(NF.TinyRoMa())
+a = NF.encode_image(model, img_a)
+b = NF.encode_image(model, img_b)
+ws = NF.workspace(model; height=a.image_size[1], width=a.image_size[2],
+                  height_b=b.image_size[1], width_b=b.image_size[2])
+warp_ab = NF.match_encoded!(ws, model, a, b)
+c = NF.encode_image(model, img_c)
+warp_bc = NF.match_encoded!(ws, model, b, c)
+```
+
+For a LightGlue pipeline, use `NF.workspace(pipeline; height, width, max_keypoints_a, max_keypoints_b)` with capacities large enough for the stream.
