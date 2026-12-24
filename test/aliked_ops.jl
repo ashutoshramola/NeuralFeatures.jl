@@ -148,3 +148,20 @@ end
                                           zeros(Float32, 2, 4, 8, 0), w, b, Float32[]; params...) === empty_out
     end
 end
+
+@testset "ALIKED non-finite candidates and features" begin
+    ws = NeuralFeatures.ALIKEDCPUWorkspace(32, 32; max_keypoints = 16, variant = :n16)
+    fill!(ws.score_map, NaN32)
+    @test NeuralFeatures._aliked_dkd_extract_cpu!(ws, 16, 0.0f0, 2) == 0
+    ws.score_map[8:12, 8:12, 1, 1] .= 0.5f0
+    n = NeuralFeatures._aliked_dkd_extract_cpu!(ws, 16, 0.0f0, 2)
+    @test n == 16
+    @test all(x -> 7 <= x <= 11, view(ws.cand_xs, 1:25)) && all(y -> 7 <= y <= 11, view(ws.cand_ys, 1:25))
+
+    kpts, scores, descs = Float32[1 2 3 4; 1 2 3 4], Float32[1, NaN32, 3, 4], ones(Float32, 8, 4)
+    descs[5, 3] = NaN32
+    k, s, d = NeuralFeatures._aliked_finite_features(kpts, scores, descs)
+    @test k == Float32[1 4; 1 4] && s == Float32[1, 4] && size(d) == (8, 2) && all(isfinite, d)
+    k2, s2, d2 = NeuralFeatures._aliked_finite_features(k, s, d)
+    @test k2 === k && s2 === s && d2 === d
+end

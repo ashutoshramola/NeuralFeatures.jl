@@ -625,39 +625,41 @@ function match_images_xfeat_cuda(
     img_a::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
     img_b::Union{Array{Float32,4},CUDA.CuArray{Float32,4}},
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
-    wa, ha, _, ba = size(img_a)
-    wb, hb, _, bb = size(img_b)
-    if (wa, ha, ba) == (wb, hb, bb)
-        ws = xfeat_cuda_workspace(extractor, ha, wa, ba)
-        fa = extract_xfeat_cuda!(ws, extractor, img_a)
-        fb = extract_xfeat_cuda!(ws, extractor, img_b)
-    else
-        fa = extract_xfeat_cuda(extractor, img_a)
-        fb = extract_xfeat_cuda(extractor, img_b)
-    end
-    m = match_features_cuda(NeuralFeatures.MutualNearestNeighbors(; min_score = -1.0f0), fa, fb)
-    k = length(m.indices_a)
-    if k == 0
-        return NeuralFeatures.CoordinateMatches(
-            CUDA.CuMatrix{Float32}(undef, 2, 0),
-            CUDA.CuMatrix{Float32}(undef, 2, 0),
-            CUDA.CuVector{Float32}(undef, 0),
+    return _with_cuda_context(extractor.context) do
+        wa, ha, _, ba = size(img_a)
+        wb, hb, _, bb = size(img_b)
+        if (wa, ha, ba) == (wb, hb, bb)
+            ws = xfeat_cuda_workspace(extractor, ha, wa, ba)
+            fa = extract_xfeat_cuda!(ws, extractor, img_a)
+            fb = extract_xfeat_cuda!(ws, extractor, img_b)
+        else
+            fa = extract_xfeat_cuda(extractor, img_a)
+            fb = extract_xfeat_cuda(extractor, img_b)
+        end
+        m = match_features_cuda(NeuralFeatures.MutualNearestNeighbors(; min_score = -1.0f0), fa, fb)
+        k = length(m.indices_a)
+        if k == 0
+            return NeuralFeatures.CoordinateMatches(
+                CUDA.CuMatrix{Float32}(undef, 2, 0),
+                CUDA.CuMatrix{Float32}(undef, 2, 0),
+                CUDA.CuVector{Float32}(undef, 0),
+            )
+        end
+        pts_a = CUDA.CuMatrix{Float32}(undef, 2, k)
+        pts_b = CUDA.CuMatrix{Float32}(undef, 2, k)
+        threads = 256
+        blocks = cld(k, threads)
+        CUDA.@cuda threads = threads blocks = blocks _gather_matched_coords_kernel!(
+            pts_a,
+            pts_b,
+            fa.keypoints,
+            fb.keypoints,
+            m.indices_a,
+            m.indices_b,
+            k,
         )
+        NeuralFeatures.CoordinateMatches(pts_a, pts_b, m.scores)
     end
-    pts_a = CUDA.CuMatrix{Float32}(undef, 2, k)
-    pts_b = CUDA.CuMatrix{Float32}(undef, 2, k)
-    threads = 256
-    blocks = cld(k, threads)
-    CUDA.@cuda threads = threads blocks = blocks _gather_matched_coords_kernel!(
-        pts_a,
-        pts_b,
-        fa.keypoints,
-        fb.keypoints,
-        m.indices_a,
-        m.indices_b,
-        k,
-    )
-    return NeuralFeatures.CoordinateMatches(pts_a, pts_b, m.scores)
 end
 
 function _gather_dense_cells_kernel!(

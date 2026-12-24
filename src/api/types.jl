@@ -91,6 +91,8 @@ end
     ALIKED(; variant::Symbol = :n16, max_keypoints::Int = 4096, detection_threshold::Float32 = 0.2f0)
 
 Specification for ALIKED sparse keypoint extraction (default variant `:n16`, 128-D descriptors).
+Returned keypoints, scores and descriptors are always finite. Candidates affected by non-finite
+input are dropped, so fewer than `max_keypoints` features may be returned.
 """
 struct ALIKED <: AbstractExtractorSpec
     variant::Symbol

@@ -28,8 +28,11 @@
 
     # _CPUStaticRows failure-recovery and reset
     calls = Threads.Atomic{Int}(0)
-    team = NeuralFeatures._CPUStaticRows((lo, hi, ref) -> (Threads.atomic_add!(ref, hi - lo + 1); nothing), (Ref(calls),))
-    failing_starter(t, lane, wake, cancelled) = lane == 2 ? error("simulated worker failure") : NeuralFeatures._cpu_pin_row_worker!(t, lane, wake, cancelled)
+    chunks = Threads.Atomic{Int}(0)
+    team = NeuralFeatures._CPUStaticRows(
+        (lo, hi, ref) -> (Threads.atomic_add!(chunks, 1); Threads.atomic_add!(ref, hi - lo + 1); nothing), (Ref(calls),))
+    failing_starter(t, lane, wake, gen, cancelled) =
+        lane == 2 ? error("simulated worker failure") : NeuralFeatures._cpu_pin_row_worker!(t, lane, wake, gen, cancelled)
     if Threads.threadpoolsize() > 1
         @test_throws Exception NeuralFeatures._cpu_start_rows!(team, failing_starter)
         @test isempty(team.wake)
@@ -38,6 +41,8 @@
     end
     NeuralFeatures._cpu_rows!(team, 16, true, calls)
     @test calls[] == 16
+    @test chunks[] == min(16, Threads.threadpoolsize())
+    @test length(team.wake) == (Threads.threadpoolsize() > 1 ? Threads.threadpoolsize() : 0)
     NeuralFeatures._cpu_reset_rows!(team)
     @test isempty(team.wake) && team.lanes == 0 && team.pending[] == 0
 
