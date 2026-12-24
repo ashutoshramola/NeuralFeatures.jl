@@ -6,6 +6,22 @@ using NeuralFeatures
 
 include(joinpath(@__DIR__, "..", "test_helpers.jl"))
 
+# Run `f` with a second context for device 0 current, so that work which leaves the model's
+# device scope fails on a single GPU. Returns the result and whether that context was restored.
+function _with_foreign_context(f)
+    primary = CUDA.context()
+    foreign = CUDA.CuContext(CUDA.device())
+    try
+        CUDA.context!(foreign)
+        result = f()
+        restored = CUDA.context() == foreign
+        return result, restored
+    finally
+        CUDA.context!(primary)
+        CUDA.unsafe_destroy!(foreign)
+    end
+end
+
 @testset "MNN preserves host storage when the CUDA extension is loaded" begin
     d = zeros(Float32, 128, 2)
     d[1, 1] = d[2, 2] = 1f0
@@ -1119,7 +1135,7 @@ end
 
     @testset "v0.2.2 CUDA Dispatch, MNN Thresholds, NaN Safety & ImageCore" begin
         CUDA.allowscalar(false)
-        prev_dev = CUDA.device()
+        primary_ctx = CUDA.context()
         k_host = Float32[1 2 3 4; 5 6 7 8]
         d_host = Float32[1 0 0 0; 0 1 0 0]
         fa_view = NeuralFeatures.Features(NeuralFeatures.ALIKEDDescriptor(), view(k_host, :, :), ones(Float32, 4), d_host, (16, 16))
@@ -1134,7 +1150,8 @@ end
         scores_gpu = CUDA.CuArray(Float32[0.9f0, 0.8f0, 0.7f0, 0.6f0])
         fa_gpu_view = NeuralFeatures.Features(NeuralFeatures.ALIKEDDescriptor(), view(k_gpu, :, 1:4), CUDA.ones(Float32, 4), CUDA.CuArray(d_host), (16, 16))
         m_gpu_strided = NeuralFeatures.SparseMatches(view(idx_gpu, 1:2:4), view(idx_gpu, 2:2:4), view(scores_gpu, 1:2:4))
-        cm_gpu = NeuralFeatures._gather_pipeline_coordinates(fa_gpu_view, fa_gpu_view, m_gpu_strided)
+        cm_gpu, restored = _with_foreign_context(() -> NeuralFeatures._gather_pipeline_coordinates(fa_gpu_view, fa_gpu_view, m_gpu_strided))
+        @test restored
         @test cm_gpu.keypoints_a isa CUDA.CuMatrix{Float32}
         @test cm_gpu.scores isa CUDA.CuVector{Float32}
         @test Array(cm_gpu.keypoints_a) == Float32[1 3; 5 7]
@@ -1151,6 +1168,17 @@ end
         @test Array(match_features(NeuralFeatures.MutualNearestNeighbors(; min_score = -0.2f0), fa_mnn, fb_mnn).indices_a) == Int32[2]
         @test Array(match_features(NeuralFeatures.MutualNearestNeighbors(; min_score = 0.0f0), fa_mnn, fb_mnn).indices_a) == Int32[2]
         @test_throws ArgumentError NeuralFeatures._cuda_ext().cuda_mnn_striped(da_g, db_g; min_score = NaN32)
+        m_foreign, restored = _with_foreign_context(() -> match_features(NeuralFeatures.MutualNearestNeighbors(), fa_mnn, fb_mnn))
+        @test restored
+        @test Array(m_foreign.indices_a) == Int32[1, 2]
+
+        # Wrong-device arrays are rejected before any work starts.
+        ext = NeuralFeatures._cuda_ext()
+        @test ext._cuda_check_device(k_gpu, 0) === k_gpu
+        @test_throws ArgumentError ext._cuda_check_device(k_gpu, 1)
+        lg_out = NeuralFeatures.SparseMatches(CUDA.zeros(Int32, 2), CUDA.zeros(Int32, 2), CUDA.zeros(Float32, 2))
+        @test NeuralFeatures._lg_validate_output(NeuralFeatures.CUDABackend(; device = 0), lg_out) === nothing
+        @test_throws ArgumentError NeuralFeatures._lg_validate_output(NeuralFeatures.CUDABackend(; device = 1), lg_out)
 
         xg = CUDA.ones(Float32, 6, 6, 2, 1)
         gg = CUDA.CuArray(Float32[NaN32 Inf32 -Inf32 1.0f30; 0.0f0 0.0f0 0.0f0 1.0f30])
@@ -1165,16 +1193,48 @@ end
         @test rgba_it.layout === :HWC && size(rgba_it.data) == (8, 8, 3)
         @test graya_it.layout === :HW && size(graya_it.data) == (8, 8)
 
-        if isfile(paths.aliked)
-            ctx_d = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = 0))
-            al_nan = prepare(NeuralFeatures.ALIKED(; detection_threshold = 0.0f0, max_keypoints = 16); context = ctx_d, checkpoint_path = paths.aliked)
-            nan_img = fill(0.3f0, 64, 64, 3)
-            nan_img[10, 10, 1] = NaN32
-            feats_nan = NeuralFeatures.to_host(extract(al_nan, NeuralFeatures.ImageTensor(nan_img, :HWC)))
-            @test size(feats_nan.keypoints, 2) <= 16
-            @test !any(isnan, feats_nan.keypoints)
+        ctx_d = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = 0))
+        if isfile(paths.xfeat)
+            xf_d = prepare(NeuralFeatures.XFeat(; top_k = 256); context = ctx_d, checkpoint_path = paths.xfeat)
+            blank = zeros(Float32, 64, 64)
+            for (img_a, img_b, matched) in ((a, b, true), (a, b[:, 1:64], true), (blank, blank, false))
+                expected = NeuralFeatures.to_host(match_images(xf_d, img_a, img_b))
+                @test !isempty(expected.scores) == matched
+                cm, restored = _with_foreign_context(() -> match_images(xf_d, img_a, img_b))
+                @test restored
+                @test CUDA.context(cm.keypoints_a) == CUDA.context(cm.keypoints_b) == CUDA.context(cm.scores) == primary_ctx
+                got = NeuralFeatures.to_host(cm)
+                @test got.keypoints_a == expected.keypoints_a && got.keypoints_b == expected.keypoints_b
+                @test got.scores == expected.scores
+            end
         end
-        @test CUDA.device() == prev_dev
+        if isfile(paths.aliked)
+            al_nan = prepare(NeuralFeatures.ALIKED(; detection_threshold = 0.0f0, max_keypoints = 16); context = ctx_d, checkpoint_path = paths.aliked)
+
+            # Keep some, all and none of the features.
+            al_ws = NeuralFeatures.workspace(al_nan; height = 64, width = 64)
+            f_k, f_s, f_d = Float32[1 2 3 4; 1 2 3 4], Float32[1, NaN32, 3, 4], ones(Float32, 128, 4)
+            f_d[100, 3] = NaN32
+            k, s, d = ext._aliked_finite_features_cuda!(al_ws, CUDA.CuArray(f_k), CUDA.CuArray(f_s), CUDA.CuArray(f_d))
+            @test Array(k) == Float32[1 4; 1 4] && Array(s) == Float32[1, 4] && Array(d) == ones(Float32, 128, 2)
+            k2, s2, d2 = ext._aliked_finite_features_cuda!(al_ws, k, s, d)
+            @test k2 === k && s2 === s && d2 === d
+            k0, s0, d0 = ext._aliked_finite_features_cuda!(al_ws, k, CUDA.fill(NaN32, 2), d)
+            @test size(k0) == (2, 0) && isempty(s0) && size(d0) == (128, 0)
+
+            for side in (64, 256)
+                nan_img = Float32[0.5 + 0.4 * sin(0.37 * x * c) * cos(0.23 * y) for y in 1:side, x in 1:side, c in 1:3]
+                @test length(extract(al_nan, NeuralFeatures.ImageTensor(nan_img, :HWC)).scores) == 16
+                nan_img[10, 10, 1] = NaN32
+                feats, restored = _with_foreign_context(() -> extract(al_nan, NeuralFeatures.ImageTensor(nan_img, :HWC)))
+                @test restored
+                feats_nan = NeuralFeatures.to_host(feats)
+                @test side == 64 ? isempty(feats_nan.scores) : 0 < length(feats_nan.scores) <= 16
+                @test all(isfinite, feats_nan.keypoints) && all(isfinite, feats_nan.scores) && all(isfinite, feats_nan.descriptors)
+                @test size(feats_nan.keypoints, 2) == size(feats_nan.descriptors, 2) == length(feats_nan.scores)
+            end
+        end
+        @test CUDA.context() == primary_ctx
     end
 end
 

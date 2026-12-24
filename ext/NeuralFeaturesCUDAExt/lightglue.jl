@@ -378,8 +378,11 @@ function _lg_owned_matches(ws::NeuralFeatures.LightGlueWorkspace{_LGCuda},n::Int
     return out
 end
 
-function _lg_validate_output(::_LGCuda,out::NeuralFeatures.SparseMatches)
+function _lg_validate_output(backend::_LGCuda,out::NeuralFeatures.SparseMatches)
     out.indices_a isa CUDA.AnyCuArray && out.indices_b isa CUDA.AnyCuArray && out.scores isa CUDA.AnyCuArray ||
         throw(ArgumentError("CUDA LightGlue requires device output buffers"))
+    _cuda_check_device(out.indices_a,backend.device,"LightGlue output indices_a")
+    _cuda_check_device(out.indices_b,backend.device,"LightGlue output indices_b")
+    _cuda_check_device(out.scores,backend.device,"LightGlue output scores")
     return nothing
 end

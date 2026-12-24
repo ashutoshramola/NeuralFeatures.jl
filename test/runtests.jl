@@ -25,6 +25,7 @@ using NeuralFeatures
     include("test_helpers.jl")
     include("api.jl")
     include("workspace.jl")
+    include("cpu_workers.jl")
     include("safetensors.jl")
     include("operators.jl")
     include("xfeat_parity.jl")

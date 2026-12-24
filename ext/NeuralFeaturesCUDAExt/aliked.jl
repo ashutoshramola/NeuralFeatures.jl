@@ -494,18 +494,68 @@ function _aliked_nms_border_kernel!(supp, heat, mask, w::Int, h::Int, pad::Int)
     return nothing
 end
 
-function _aliked_all_cand_kernel!(xs, ys, scores, nms_scores, w::Int, h::Int)
+function _aliked_finite_cand_mask_kernel!(mask, nms_scores, score_map)
     i = _cuda_operator_index()
-    if i <= w * h
-        row, col = divrem(i - 1, w)
+    if i <= length(mask)
+        @inbounds mask[i] = Int32(isfinite(nms_scores[i]) && isfinite(score_map[i]))
+    end
+    return nothing
+end
+
+function _aliked_finite_feature_mask_kernel!(mask, kpts, scores, descs)
+    i = _cuda_operator_index()
+    if i <= length(mask)
         @inbounds begin
-            xs[i] = Int32(col)
-            ys[i] = Int32(row)
-            s = nms_scores[i]
-            scores[i] = ifelse(isfinite(s), s, -Inf32)
+            ok = isfinite(scores[i]) && isfinite(kpts[1, i]) && isfinite(kpts[2, i])
+            for c in axes(descs, 1)
+                ok &= isfinite(descs[c, i])
+            end
+            mask[i] = Int32(ok)
         end
     end
     return nothing
+end
+
+function _aliked_compact_features_kernel!(kpts_out, scores_out, descs_out, kpts, scores, descs, mask, offsets)
+    i = _cuda_operator_index()
+    if i <= length(mask) && (@inbounds mask[i] != 0)
+        @inbounds begin
+            j = offsets[i]
+            kpts_out[1, j] = kpts[1, i]
+            kpts_out[2, j] = kpts[2, i]
+            scores_out[j] = scores[i]
+            for c in axes(descs, 1)
+                descs_out[c, j] = descs[c, i]
+            end
+        end
+    end
+    return nothing
+end
+
+# Device counterpart of `NeuralFeatures._aliked_finite_features`.
+function _aliked_finite_features_cuda!(
+    ws::ALIKEDCUDAWorkspace,
+    kpts::CUDA.CuMatrix{Float32},
+    scores::CUDA.CuVector{Float32},
+    descs::CUDA.CuMatrix{Float32},
+)
+    n = length(scores)
+    threads = _CUDA_OPERATOR_THREADS
+    blocks = cld(n, threads)
+    mask = view(ws.cand_mask, 1:n)
+    offsets = view(ws.cand_offsets, 1:n)
+    CUDA.@cuda threads = threads blocks = blocks _aliked_finite_feature_mask_kernel!(mask, kpts, scores, descs)
+    n_keep = _cuda_compaction_offsets!(offsets, mask)
+    n_keep == n && return kpts, scores, descs
+    kpts_out = CUDA.CuMatrix{Float32}(undef, 2, n_keep)
+    scores_out = CUDA.CuVector{Float32}(undef, n_keep)
+    descs_out = CUDA.CuMatrix{Float32}(undef, size(descs, 1), n_keep)
+    if n_keep > 0
+        CUDA.@cuda threads = threads blocks = blocks _aliked_compact_features_kernel!(
+            kpts_out, scores_out, descs_out, kpts, scores, descs, mask, offsets
+        )
+    end
+    return kpts_out, scores_out, descs_out
 end
 
 function _aliked_dkd_softargmax_kernel!(
@@ -626,11 +676,18 @@ function _aliked_dkd_extract_cuda!(
         use_order = n_cand > max_keypoints
         n_sel = use_order ? cuda_topk_desc!(ws.topk_order, ws.topk_keys, cand_scores, max_keypoints; n = n_cand) : n_cand
     else
-        n_cand = total
+        # NMS writes 0 for a suppressed NaN, so the raw score has to be checked too.
+        CUDA.@cuda threads = threads blocks = blocks _aliked_finite_cand_mask_kernel!(ws.cand_mask, ws.nms_supp, ws.score_map)
+        n_cand = _cuda_compaction_offsets!(ws.cand_offsets, ws.cand_mask)
+        if n_cand == 0
+            return 0, CUDA.CuMatrix{Float32}(undef, 2, 0), CUDA.CuVector{Float32}(undef, 0)
+        end
         cand_xs = view(ws.cand_xs, 1:n_cand)
         cand_ys = view(ws.cand_ys, 1:n_cand)
         cand_scores = view(ws.cand_scores, 1:n_cand)
-        CUDA.@cuda threads = threads blocks = blocks _aliked_all_cand_kernel!(cand_xs, cand_ys, cand_scores, ws.nms_supp, w, h)
+        CUDA.@cuda threads = threads blocks = blocks _sp_cand_scatter_kernel!(
+            cand_xs, cand_ys, cand_scores, ws.cand_mask, ws.cand_offsets, ws.nms_supp, w
+        )
         use_order = true
         n_sel = cuda_topk_desc!(ws.topk_order, ws.topk_keys, cand_scores, max_keypoints; n = n_cand)
     end
@@ -801,6 +858,7 @@ function _aliked_extract_cuda(
     end
 
     descs_out = _aliked_sddh_extract_cuda!(ws, weights, n_sel)
+    kpts_out, scores_out, descs_out = _aliked_finite_features_cuda!(ws, kpts_out, scores_out, descs_out)
     return NeuralFeatures.Features(NeuralFeatures.ALIKEDDescriptor(), kpts_out, scores_out, descs_out, (h_orig, w_orig))
 end
 

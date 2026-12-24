@@ -31,6 +31,22 @@ jobs:
         with:
           force_version_in_pkg_test: true
 
+  threaded-cpu:
+    name: Four Threads - Julia 1.13
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.13'
+      - uses: julia-actions/cache@v2
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+        env:
+          JULIA_NUM_THREADS: '4'
+        with:
+          force_version_in_pkg_test: true
+
   jet:
     name: JET Static Analysis - Julia 1.13
     runs-on: ubuntu-latest

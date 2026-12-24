@@ -151,6 +151,9 @@ end
 
 # Bootstrap sticky workers with @threads :static once, then hand them new chunks
 # through reusable events. The slots keep each argument concrete for inference.
+# `pending`, not `done`, says whether workers have finished: an exception thrown into
+# a waiting caller can consume the `done` wake-up. `epoch` numbers each call, and
+# `gen` hands that number to a lane, so a repeated wake-up never runs a lane twice.
 mutable struct _CPUStaticRows{F,R<:Tuple,A<:Tuple}
     const run::F
     const slots::R
@@ -159,14 +162,16 @@ mutable struct _CPUStaticRows{F,R<:Tuple,A<:Tuple}
     const done::Base.Event
     const pending::Threads.Atomic{Int}
     wake::Vector{Base.Event}
+    gen::Vector{Threads.Atomic{Int}}
     errors::Vector{Any}
     items::Int
     lanes::Int
+    epoch::Int
 end
 
 _CPUStaticRows(run::F, slots::R) where {F,R<:Tuple} =
     _CPUStaticRows(run, slots, map(getindex, slots), ReentrantLock(), Base.Event(true),
-                   Threads.Atomic{Int}(0), Base.Event[], Any[], 0, 0)
+                   Threads.Atomic{Int}(0), Base.Event[], Threads.Atomic{Int}[], Any[], 0, 0, 0)
 
 const _CPU_EMPTY_IMAGE = Array{Float32,4}(undef, 0, 0, 0, 0)
 
@@ -178,10 +183,15 @@ const _CPU_EMPTY_IMAGE = Array{Float32,4}(undef, 0, 0, 0, 0)
     return nothing
 end
 
-function _cpu_row_worker!(team::_CPUStaticRows, lane::Int, wake::Base.Event, cancelled::Threads.Atomic{Bool})
+function _cpu_row_worker!(team::_CPUStaticRows, lane::Int, wake::Base.Event, gen::Threads.Atomic{Int},
+                          cancelled::Threads.Atomic{Bool})
+    seen = 0
     while true
         wait(wake)
         cancelled[] && return nothing
+        epoch = gen[]
+        epoch == seen && continue
+        seen = epoch
         try
             _cpu_run_lane!(team, lane)
         catch err
@@ -192,9 +202,10 @@ function _cpu_row_worker!(team::_CPUStaticRows, lane::Int, wake::Base.Event, can
     end
 end
 
-function _cpu_pin_row_worker!(team::_CPUStaticRows, lane::Int, wake::Base.Event, cancelled::Threads.Atomic{Bool})
+function _cpu_pin_row_worker!(team::_CPUStaticRows, lane::Int, wake::Base.Event, gen::Threads.Atomic{Int},
+                              cancelled::Threads.Atomic{Bool})
     # Task is sticky by default and schedule pins it to this bootstrap thread.
-    lane == 1 || schedule(Task(() -> _cpu_row_worker!(team, lane, wake, cancelled)))
+    lane == 1 || schedule(Task(() -> _cpu_row_worker!(team, lane, wake, gen, cancelled)))
     return nothing
 end
 
@@ -203,11 +214,12 @@ end
     lanes = Threads.threadpoolsize()
     lanes <= 1 && return false
     wakes = [Base.Event(true) for _ in 1:lanes]
+    gens = [Threads.Atomic{Int}(0) for _ in 1:lanes]
     errs = Any[nothing for _ in 1:lanes]
     cancelled = Threads.Atomic{Bool}(false)
     try
         Threads.@threads :static for lane in 1:lanes
-            starter(team, lane, wakes[lane], cancelled)
+            starter(team, lane, wakes[lane], gens[lane], cancelled)
         end
     catch err
         cancelled[] = true
@@ -222,15 +234,19 @@ end
         rethrow()
     end
     team.errors = errs
+    team.gen = gens
+    team.epoch = 0
     team.wake = wakes
     return true
 end
 
 function _cpu_reset_rows!(team::_CPUStaticRows)
     empty!(team.wake)
+    empty!(team.gen)
     empty!(team.errors)
     team.items = 0
     team.lanes = 0
+    team.epoch = 0
     team.pending[] = 0
     Base.reset(team.done)
     _cpu_store_slots!(team.slots, team.idle)
@@ -238,6 +254,37 @@ function _cpu_reset_rows!(team::_CPUStaticRows)
 end
 
 @inline _cpu_store_slots!(slots::Tuple, args::Tuple) = map((slot, arg) -> (slot[] = arg; nothing), slots, args)
+
+# Wake every worker lane of the current epoch, retrying a lane if an exception thrown
+# into this task interrupts the call. Safe to repeat. Returns the first such exception.
+function _cpu_wake_lanes!(team::_CPUStaticRows)
+    caught = nothing
+    lane = 2
+    while lane <= team.lanes
+        try
+            team.gen[lane][] = team.epoch
+            notify(team.wake[lane])
+            lane += 1
+        catch err
+            caught === nothing && (caught = err)
+        end
+    end
+    return caught
+end
+
+# Workers write into the caller's arrays, so never return while one is still running.
+# Returns the first exception thrown into this task while it waited.
+function _cpu_drain_lanes!(team::_CPUStaticRows)
+    caught = nothing
+    while team.pending[] != 0
+        try
+            wait(team.done)
+        catch err
+            caught === nothing && (caught = err)
+        end
+    end
+    return caught
+end
 
 function _cpu_rows!(team::_CPUStaticRows, items::Int, parallel::Bool, args::Vararg{Any,N}) where {N}
     items == 0 && return nothing
@@ -253,21 +300,27 @@ function _cpu_rows!(team::_CPUStaticRows, items::Int, parallel::Bool, args::Vara
         team.items = items
         team.lanes = min(items, length(team.wake))
         _cpu_store_slots!(team.slots, args)
+        fill!(team.errors, nothing)
+        team.epoch += 1
         team.pending[] = team.lanes - 1
-        for lane in 2:team.lanes
-            notify(team.wake[lane])
-        end
+        caught = nothing
         failure = nothing
+        woken = false
         try
-            _cpu_run_lane!(team, 1)
+            caught = _cpu_wake_lanes!(team)
+            woken = true
+            caught === nothing && _cpu_run_lane!(team, 1)
         finally
-            wait(team.done)
+            woken || (caught = _cpu_wake_lanes!(team))
+            interrupted = _cpu_drain_lanes!(team)
+            caught === nothing && (caught = interrupted)
             _cpu_store_slots!(team.slots, team.idle)
             for lane in 2:team.lanes
                 failure === nothing && (failure = team.errors[lane])
                 team.errors[lane] = nothing
             end
         end
+        caught === nothing || throw(caught)
         failure === nothing || throw(failure)
     finally
         unlock(team.lock)

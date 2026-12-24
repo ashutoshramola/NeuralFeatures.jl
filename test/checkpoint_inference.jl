@@ -93,6 +93,17 @@ end
             cm_xf = match_images(xf_mnn, img_a, img_b)
             @test !isempty(cm_xf.scores)
 
+            al_nan = prepare(NeuralFeatures.ALIKED(; detection_threshold = 0.0f0, max_keypoints = 16); context = ctx, checkpoint_path = al_ckpt)
+            for side in (64, 256)
+                nan_img = repeat(first(_artifact_textured_pair(side, side)), 1, 1, 3)
+                @test length(extract(al_nan, NeuralFeatures.ImageTensor(nan_img, :HWC)).scores) == 16
+                nan_img[10, 10, 1] = NaN32
+                f_nan = extract(al_nan, NeuralFeatures.ImageTensor(nan_img, :HWC))
+                @test side == 64 ? isempty(f_nan.scores) : 0 < length(f_nan.scores) <= 16
+                @test all(isfinite, f_nan.keypoints) && all(isfinite, f_nan.scores) && all(isfinite, f_nan.descriptors)
+                @test size(f_nan.keypoints, 2) == size(f_nan.descriptors, 2) == length(f_nan.scores)
+            end
+
             xfs = prepare(NeuralFeatures.XFeatStar(; top_k = 512, confidence_threshold = 0.12f0); context = ctx, checkpoint_path = xf_ckpt)
             cm_star = match_images(xfs, img_a, img_b)
             @test !isempty(cm_star.scores)

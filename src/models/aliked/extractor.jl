@@ -148,13 +148,17 @@ function _aliked_dkd_extract_cpu!(
             use_order = false
         end
     else
+        # NMS writes 0 for a suppressed NaN, so the raw score has to be checked too.
         @inbounds for y in 1:h, x in 1:w
-            n_cand += 1
-            ws.cand_xs[n_cand] = Int32(x - 1)
-            ws.cand_ys[n_cand] = Int32(y - 1)
             s = nms_scores[x, y, 1, 1]
-            ws.cand_scores[n_cand] = ifelse(isfinite(s), s, -Inf32)
+            if isfinite(s) && isfinite(score_map[x, y, 1, 1])
+                n_cand += 1
+                ws.cand_xs[n_cand] = Int32(x - 1)
+                ws.cand_ys[n_cand] = Int32(y - 1)
+                ws.cand_scores[n_cand] = s
+            end
         end
+        n_cand == 0 && return 0
         n_sel = topk_desc!(ws.topk_order, view(ws.cand_scores, 1:n_cand), max_keypoints; n = n_cand)
         use_order = true
     end
@@ -290,6 +294,15 @@ function _aliked_sddh_extract_cpu!(
     return descs_out
 end
 
+# Sampling can reach a NaN next to a finite keypoint. Drop such features, and return the
+# inputs themselves when there are none.
+function _aliked_finite_features(kpts::Matrix{Float32}, scores::Vector{Float32}, descs::Matrix{Float32})
+    finite(i) = isfinite(scores[i]) && all(isfinite, view(kpts, :, i)) && all(isfinite, view(descs, :, i))
+    all(finite, eachindex(scores)) && return kpts, scores, descs
+    keep = filter(finite, eachindex(scores))
+    return kpts[:, keep], scores[keep], descs[:, keep]
+end
+
 function _aliked_extract_cpu(
     ws::ALIKEDCPUWorkspace,
     weights::ALIKEDCPUWeights,
@@ -326,6 +339,7 @@ function _aliked_extract_cpu(
         kpts_out[2, i] = ws.kpts_px[2, i] + 1.0f0
         scores_out[i] = ws.kpt_scores_buf[1, i]
     end
+    kpts_out, scores_out, descs_out = _aliked_finite_features(kpts_out, scores_out, descs_out)
     return Features(ALIKEDDescriptor(), kpts_out, scores_out, descs_out, (h_orig, w_orig))
 end
 
