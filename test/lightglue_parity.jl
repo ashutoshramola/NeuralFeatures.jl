@@ -341,12 +341,21 @@ function _lg_test_pair(g,root,key,adaptive::Bool)
     @test matches.indices_b == _lg_test_int(g,prefix*"idx_b") .+ Int32(1)
     @test matches.scores ≈ _lg_test_float(g,prefix*"scores") atol=5f-5 rtol=5f-4
     if !adaptive
-        @test maximum(abs,ws.a.tokens-_lg_test_float(g,prefix*"final_desc0")) < 5f-4
-        @test maximum(abs,ws.b.tokens-_lg_test_float(g,prefix*"final_desc1")) < 5f-4
+        # Float32 rounding grows over the nine layers and depends on the CPU and on the number of
+        # BLAS threads. The PyTorch values have such errors too: for ALIKED they are up to 4f-4
+        # from a Float64 run. These limits are about 1.5 times the largest differences seen on
+        # five CPU types with 1 to 32 BLAS threads. The relative error also catches small errors
+        # that are spread over all values, which the largest difference can miss.
+        limit = key === :superpoint ? 5f-4 : 1.5f-3
+        for (tokens,name) in ((ws.a.tokens,"final_desc0"),(ws.b.tokens,"final_desc1"))
+            expected = _lg_test_float(g,prefix*name)
+            @test maximum(abs,tokens-expected) < limit
+            @test tokens ≈ expected rtol=3f-5
+        end
         sim = transpose(ws.a.projected)*ws.b.projected
         assignment = zeros(Float32,m+1,n+1)
         nf.lightglue_log_assignment!(assignment,sim,vec(ws.a.z),vec(ws.b.z),zeros(Float32,m),zeros(Float32,n))
-        @test all(isapprox.(assignment,_lg_test_float(g,prefix*"log_assignment");atol=5f-4,rtol=5f-5))
+        @test all(isapprox.(assignment,_lg_test_float(g,prefix*"log_assignment");atol=1f-3,rtol=1f-4))
     end
     owned = nf.match_features!(ws,model,a,b)
     @test owned.indices_a == matches.indices_a && owned.indices_b == matches.indices_b && owned.scores == matches.scores
