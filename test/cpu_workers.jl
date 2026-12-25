@@ -84,10 +84,58 @@ end
         @test all(==(-1), out)
 
         # A repeated wake-up does not run a lane again.
-        foreach(notify, team.wake[2:end])
+        foreach(notify, team.wake)
         Libc.systemsleep(0.01)
         @test team.pending[] == 0
         NeuralFeatures._cpu_rows!(team, 64, true, out, open, -2)
         @test all(==(-2), out) && team.pending[] == 0
+    end
+end
+
+# Two lanes on one thread would run one after the other.
+function _cpu_workers_record!(lo, hi, thread)
+    for i in lo:hi
+        thread[i] = Threads.threadid()
+    end
+    return nothing
+end
+
+@testset "CPU workers called from any thread" begin
+    if Threads.threadpoolsize() == 1
+        _record_skip!("CPU workers called from any thread", "needs more than one Julia thread")
+    else
+        lanes = Threads.threadpoolsize()
+        team = NeuralFeatures._CPUStaticRows(_cpu_workers_record!, (Ref(Int[]),))
+        NeuralFeatures._cpu_rows!(team, lanes, true, zeros(Int, lanes))
+        seen = [zeros(Int, lanes) for _ in 1:lanes]
+        few = [zeros(Int, 2) for _ in 1:lanes]
+        callers = zeros(Int, lanes)
+        for caller in 1:lanes
+            task = Task() do
+                callers[caller] = Threads.threadid()
+                NeuralFeatures._cpu_rows!(team, lanes, true, seen[caller])
+                NeuralFeatures._cpu_rows!(team, 2, true, few[caller])
+            end
+            ccall(:jl_set_task_tid, Cint, (Any, Cint), task, Threads.threadpoolsize(:interactive) + caller - 1)
+            wait(schedule(task))
+        end
+        @test allunique(callers)
+        @test all(allunique, seen)
+        @test all(allunique, few)
+        @test all(caller -> callers[caller] in seen[caller] && callers[caller] in few[caller], 1:lanes)
+
+        # A failing lane surfaces from every caller and leaves the team usable.
+        failing = NeuralFeatures._CPUStaticRows((lo, hi, bad) -> lo <= bad <= hi ? error("lane failure") : nothing, (Ref(0),))
+        for bad in 1:lanes
+            task = Threads.@spawn try
+                NeuralFeatures._cpu_rows!(failing, lanes, true, bad)
+                nothing
+            catch err
+                err
+            end
+            @test fetch(task) == ErrorException("lane failure")
+            @test NeuralFeatures._cpu_rows!(failing, lanes, true, 0) === nothing
+            @test failing.pending[] == 0
+        end
     end
 end
