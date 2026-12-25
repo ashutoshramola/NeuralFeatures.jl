@@ -140,6 +140,7 @@ function __init__()
         _MAXPOOL5_ROWS,
         _RESIZE_ROWS,
         _KEYPOINT_HEATMAP_ROWS,
+        _ATTENTION_SOFTMAX_COLS,
     )
         _cpu_reset_rows!(team)
     end
