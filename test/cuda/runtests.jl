@@ -59,6 +59,156 @@ end
     @test success(cmd)
 end
 
+@testset "CUDA GEMMs" begin
+    CUDA.allowscalar(false)
+    ext = NeuralFeatures._cuda_ext()
+    backend = NeuralFeatures.CUDABackend(; device = 0)
+    blas = CUDA.CUBLAS
+    la = NeuralFeatures.LinearAlgebra
+
+    # Attention against CPU reference
+    q = reshape(Float32[(mod(11i, 31) - 15) / 16 for i in 1:40], 8, 5)
+    k = reshape(Float32[(mod(11i + 3, 31) - 15) / 16 for i in 1:32], 8, 4)
+    v = reshape(Float32[(mod(11i + 7, 31) - 15) / 16 for i in 1:32], 8, 4)
+    scale = inv(sqrt(4.0f0))
+    ref_sdpa = similar(q)
+    NeuralFeatures.sdpa!(ref_sdpa, q, k, v, zeros(Float32, 6, 3); num_heads = 2, scale)
+
+    dq, dk, dv = CUDA.CuArray(q), CUDA.CuArray(k), CUDA.CuArray(v)
+    scratch32 = CUDA.zeros(Float32, 6, 3)
+    probs32 = CUDA.zeros(Float32, 6, 3)
+    out_sdpa = CUDA.CuMatrix{Float32}(undef, size(q))
+    @test maximum(abs, Array(ext.cuda_sdpa!(out_sdpa, dq, dk, dv, scratch32; num_heads = 2, scale)) .- ref_sdpa) <= 1f-6
+    fill!(out_sdpa, 0.0f0)
+    @test maximum(abs, Array(ext.cuda_roma_sdpa!(out_sdpa, dq, dk, dv, scratch32, probs32; num_heads = 2, scale)) .- ref_sdpa) <= 1f-6
+
+    dq16, dk16, dv16 = CUDA.CuArray(Float16.(q)), CUDA.CuArray(Float16.(k)), CUDA.CuArray(Float16.(v))
+    probs16 = CUDA.zeros(Float16, 6, 3)
+    out_sdpa16 = CUDA.CuMatrix{Float16}(undef, size(q))
+    @test maximum(abs, Float32.(Array(ext.cuda_roma_sdpa!(out_sdpa16, dq16, dk16, dv16, scratch32, probs16; num_heads = 2, scale))) .- ref_sdpa) <= 2f-3
+
+    # Linear and LightGlue matrix products against CPU reference
+    w = reshape(Float32[(mod(13i, 31) - 15) / 16 for i in 1:42], 7, 6)
+    wt = Matrix(la.transpose(w))
+    x = reshape(Float32[(mod(7i + 5, 31) - 15) / 16 for i in 1:30], 6, 5)
+    ref_lin = w * x
+    dw, dwt, dx = CUDA.CuArray(w), CUDA.CuArray(wt), CUDA.CuArray(x)
+    dwt_t = la.transpose(dwt)
+    out_lin = CUDA.CuMatrix{Float32}(undef, size(ref_lin))
+    @test maximum(abs, Array(ext.cuda_roma_linear!(out_lin, dx, dw, nothing)) .- ref_lin) <= 1f-6
+    fill!(out_lin, 0.0f0)
+    @test maximum(abs, Array(ext._lg_mul!(backend, out_lin, dw, dx)) .- ref_lin) <= 1f-6
+    fill!(out_lin, 0.0f0)
+    @test maximum(abs, Array(ext._lg_mul!(backend, out_lin, dwt_t, dx)) .- ref_lin) <= 1f-6
+
+    dw16, dx16 = CUDA.CuArray(Float16.(w)), CUDA.CuArray(Float16.(x))
+    out_lin16 = CUDA.CuMatrix{Float16}(undef, size(ref_lin))
+    @test isapprox(Float32.(Array(ext._lg_mul!(backend, out_lin16, dw16, dx16))), ref_lin; atol = 1f-2, rtol = 1f-2)
+
+    # Precision does not follow the caller's math mode (TF32 rounds 128 * 1.000244140625f0 to 128f0)
+    prev_math_mode = CUDA.math_mode()
+    prev_math_precision = CUDA.math_precision()
+    CUDA.math_mode!(CUDA.FAST_MATH; precision = :TensorFloat32)
+    try
+        a_prec = CUDA.fill(1.000244140625f0, 128, 128)
+        b_prec = CUDA.fill(1.0f0, 128, 128)
+        c_prec = CUDA.CuMatrix{Float32}(undef, 128, 128)
+        @test all(==(128.03125f0), Array(ext.cuda_roma_linear!(c_prec, b_prec, a_prec, nothing; pedantic = true)))
+        fill!(c_prec, 0.0f0)
+        @test all(==(128.03125f0), Array(ext.cuda_roma_linear!(c_prec, b_prec, a_prec, nothing; pedantic = false)))
+        fill!(c_prec, 0.0f0)
+        @test all(==(128.03125f0), Array(ext._lg_mul!(backend, c_prec, a_prec, b_prec)))
+    finally
+        CUDA.math_mode!(prev_math_mode; precision = prev_math_precision)
+    end
+
+    # Warm calls perform no GPU allocations
+    CUDA.synchronize()
+    @test CUDA.@allocated(ext.cuda_roma_linear!(out_lin, dx, dw, nothing)) == 0
+    @test CUDA.@allocated(ext._lg_mul!(backend, out_lin, dw, dx)) == 0
+    @test CUDA.@allocated(ext._lg_mul!(backend, out_lin, dwt_t, dx)) == 0
+    @test CUDA.@allocated(ext._lg_mul!(backend, out_lin16, dw16, dx16)) == 0
+    @test CUDA.@allocated(ext.cuda_sdpa!(out_sdpa, dq, dk, dv, scratch32; num_heads = 2, scale)) == 0
+    @test CUDA.@allocated(ext.cuda_roma_sdpa!(out_sdpa, dq, dk, dv, scratch32, probs32; num_heads = 2, scale)) == 0
+    @test CUDA.@allocated(ext.cuda_roma_sdpa!(out_sdpa16, dq16, dk16, dv16, scratch32, probs16; num_heads = 2, scale)) == 0
+
+    # The first call in a task waits for the scalar upload, so another stream can read it
+    fetch(Threads.@spawn begin
+        slow = CUDA.rand(Float32, 4096, 4096)
+        slow_out = similar(slow)
+        la.mul!(slow_out, slow, slow)
+        CUDA.synchronize()
+        for _ in 1:8
+            la.mul!(slow_out, slow, slow)
+        end
+        queued = !CUDA.isdone(CUDA.stream())
+        finished = ext._cuda_with_gemm_scalars((h, a, b) -> CUDA.isdone(CUDA.stream()), Float32)
+        CUDA.unsafe_free!(slow); CUDA.unsafe_free!(slow_out)
+        @test queued
+        @test finished
+    end)
+
+    # Handle pointer mode and math mode are preserved on success and throw
+    get_ptr_mode(h) = (r = Ref{blas.cublasPointerMode_t}(); blas.cublasGetPointerMode_v2(h, r); r[])
+    get_math_mode(h) = (r = Ref{UInt32}(); blas.cublasGetMathMode(h, r); r[])
+    handle = blas.handle()
+    orig_ptr = get_ptr_mode(handle)
+    orig_math = get_math_mode(handle)
+    ext.cuda_roma_linear!(out_lin, dx, dw, nothing)
+    @test get_ptr_mode(handle) == orig_ptr
+    @test get_math_mode(handle) == orig_math
+    ext.cuda_sdpa!(out_sdpa, dq, dk, dv, scratch32; num_heads = 2, scale)
+    @test get_ptr_mode(handle) == orig_ptr
+    @test get_math_mode(handle) == orig_math
+    @test_throws ErrorException ext._cuda_with_gemm_scalars((h, a, b) -> error("boom"), Float32)
+    @test get_ptr_mode(handle) == orig_ptr
+    @test get_math_mode(handle) == orig_math
+    @test_throws ErrorException ext._cuda_with_blas_math(() -> error("boom"), true)
+    @test get_math_mode(handle) == orig_math
+    @test_throws ErrorException ext._cuda_with_blas_math(() -> error("boom"), false)
+    @test get_math_mode(handle) == orig_math
+
+    blas.cublasSetPointerMode_v2(handle, blas.CUBLAS_POINTER_MODE_HOST)
+    try
+        @test ext._cuda_with_gemm_scalars((h, a, b) -> get_ptr_mode(h), Float32) == blas.CUBLAS_POINTER_MODE_DEVICE
+        @test get_ptr_mode(handle) == blas.CUBLAS_POINTER_MODE_HOST
+        @test_throws ErrorException ext._cuda_with_gemm_scalars((h, a, b) -> error("boom"), Float32)
+        @test get_ptr_mode(handle) == blas.CUBLAS_POINTER_MODE_HOST
+    finally
+        blas.cublasSetPointerMode_v2(handle, orig_ptr)
+    end
+
+    blas.cublasSetMathMode(handle, blas.CUBLAS_DEFAULT_MATH)
+    try
+        default_bits = get_math_mode(handle)
+        @test_throws ErrorException ext._cuda_with_blas_math(() -> error("boom"), true)
+        @test get_math_mode(handle) == default_bits
+    finally
+        blas.cublasSetMathMode(handle, reinterpret(blas.cublasMath_t, orig_math))
+    end
+
+    # Second context on the same GPU uses its own scalars without disturbing the primary context
+    primary_ctx = CUDA.context()
+    primary_pair = ext._cuda_with_gemm_scalars((h, a, b) -> (a, b), Float32)
+    foreign_res, restored = _with_foreign_context() do
+        fq = CUDA.CuArray(q)
+        fk = CUDA.CuArray(k)
+        fv = CUDA.CuArray(v)
+        fscratch = CUDA.zeros(Float32, 6, 3)
+        fout = CUDA.CuMatrix{Float32}(undef, size(q))
+        ext.cuda_sdpa!(fout, fq, fk, fv, fscratch; num_heads = 2, scale)
+        fpair_distinct = ext._cuda_with_gemm_scalars((h, a, b) -> (a, b) !== primary_pair, Float32)
+        CUDA.synchronize()
+        (Array(fout), fpair_distinct)
+    end
+    @test restored
+    @test CUDA.context() == primary_ctx
+    @test foreign_res[2]
+    @test maximum(abs, foreign_res[1] .- ref_sdpa) <= 1f-6
+    fill!(out_sdpa, 0.0f0)
+    @test maximum(abs, Array(ext.cuda_sdpa!(out_sdpa, dq, dk, dv, scratch32; num_heads = 2, scale)) .- ref_sdpa) <= 1f-6
+end
+
 @testset "XFeat & XFeat* CUDA Parity (RTX 4070)" begin
     CUDA.allowscalar(false)
     dl_dir = joinpath(@__DIR__, "..", "fixtures", "downloads")

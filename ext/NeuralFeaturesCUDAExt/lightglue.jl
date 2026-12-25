@@ -55,7 +55,7 @@ function _lg_with_backend(f::F, backend::_LGCuda) where {F}
 end
 function _lg_mul!(::_LGCuda,out,w,x)
     return _cuda_with_blas_math(eltype(out) === Float32) do
-        _cuda_lg_with_host_scalars(eltype(out)) do handle,alpha,beta
+        _cuda_with_gemm_scalars(eltype(out)) do handle,alpha,beta
             if w isa LinearAlgebra.Transpose
                 _cuda_lg_gemm!(handle,alpha,beta,out,parent(w),x,true)
             else

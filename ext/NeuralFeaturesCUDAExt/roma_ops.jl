@@ -51,8 +51,8 @@ function _cuda_roma_gemm!(handle, alpha, beta, out, a, b, trans_a::Bool, trans_b
     algo = eltype(a) === Float16 && eltype(b) === Float16 ?
            blas.CUBLAS_GEMM_DEFAULT_TENSOR_OP : blas.CUBLAS_GEMM_DEFAULT
     GC.@preserve a b out alpha beta begin
-        ap = Ptr{Cvoid}(Base.unsafe_convert(Ptr{Float32}, alpha))
-        bp = Ptr{Cvoid}(Base.unsafe_convert(Ptr{Float32}, beta))
+        ap = Base.unsafe_convert(CUDA.CuPtr{Cvoid}, alpha)
+        bp = Base.unsafe_convert(CUDA.CuPtr{Cvoid}, beta)
         blas.cublasGemmEx(handle, ta, tb, m, n, k, ap, pointer(a), dtype_a, stride(a, 2),
                           pointer(b), dtype_b, stride(b, 2), bp, pointer(out), dtype_out,
                           stride(out, 2), blas.CUBLAS_COMPUTE_32F, algo)
@@ -70,7 +70,7 @@ function cuda_roma_linear!(out::CUDA.CuMatrix{T}, x::CUDA.CuMatrix{T}, w::CUDA.C
         fill!(out, zero(T))
     else
         _cuda_with_blas_math(pedantic) do
-            _cuda_lg_with_host_scalars(Float32) do handle, alpha, beta
+            _cuda_with_gemm_scalars(Float32) do handle, alpha, beta
                 _cuda_roma_gemm!(handle, alpha, beta, out, w, x, false, false)
             end
         end
@@ -102,7 +102,7 @@ function cuda_roma_sdpa!(out::CUDA.CuMatrix{T}, q::CUDA.CuMatrix{T}, k::CUDA.CuM
     end
     tile = T === Float32 ? size(scores_scratch, 2) : min(size(scores_scratch, 2), size(scores_t_scratch, 2))
     _cuda_with_blas_math(pedantic) do
-        _cuda_lg_with_host_scalars(Float32) do handle, alpha, beta
+        _cuda_with_gemm_scalars(Float32) do handle, alpha, beta
             for h in 1:num_heads
                 rows = ((h - 1) * hd + 1):(h * hd)
                 kh, vh = view(k, rows, :), view(v, rows, :)
@@ -196,7 +196,7 @@ function cuda_roma_gp_posterior!(out::CUDA.CuArray{Float32,4}, f1::CUDA.CuArray{
     CUDA.@cuda threads=_CUDA_OPERATOR_THREADS blocks=cld(L2, _CUDA_OPERATOR_THREADS) _cuda_roma_gp_norm_kernel!(norm2_buf, b)
     CUDA.@cuda threads=_CUDA_OPERATOR_THREADS blocks=cld(length(rhs), _CUDA_OPERATOR_THREADS) _cuda_roma_gp_basis_kernel!(rhs, pos_w, pos_b, W, H)
     _cuda_with_blas_math(true) do
-        _cuda_lg_with_host_scalars(Float32) do handle, alpha, beta
+        _cuda_with_gemm_scalars(Float32) do handle, alpha, beta
             _cuda_roma_gemm!(handle, alpha, beta, kyy, b, b, false, true)
             _cuda_roma_gemm!(handle, alpha, beta, kxy, a, b, false, true)
             CUDA.@cuda threads=_CUDA_OPERATOR_THREADS blocks=cld(length(kyy), _CUDA_OPERATOR_THREADS) _cuda_roma_gp_kernelize!(

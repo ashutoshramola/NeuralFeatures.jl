@@ -122,22 +122,44 @@ function _cuda_lg_softmax_kernel!(scores,scale::Float32)
     return nothing
 end
 
-function _cuda_lg_with_host_scalars(f::F, ::Type{T}) where {F,T}
+const _CUDA_GEMM_SCALARS_KEY = :_neuralfeatures_cuda_gemm_scalars
+
+function _cuda_with_gemm_scalars(f::F, ::Type{T}) where {F,T}
     blas = CUDA.CUBLAS
     handle = blas.handle()
+    ctx = CUDA.context()
+    tls = task_local_storage()
+    scalars = if haskey(tls,_CUDA_GEMM_SCALARS_KEY)
+        tls[_CUDA_GEMM_SCALARS_KEY]::Dict{Tuple{CUDA.CuContext,DataType},Any}
+    else
+        cache = Dict{Tuple{CUDA.CuContext,DataType},Any}()
+        tls[_CUDA_GEMM_SCALARS_KEY] = cache
+        cache
+    end
+    key = (ctx,T)
+    pair = if haskey(scalars,key)
+        scalars[key]::Tuple{CUDA.CUDACore.CuRefValue{T},CUDA.CUDACore.CuRefValue{T}}
+    else
+        created = (CUDA.CuRef{T}(one(T)),CUDA.CuRef{T}(zero(T)))
+        CUDA.synchronize()  # the upload is asynchronous; later calls may use another stream
+        scalars[key] = created
+        created
+    end
+    alpha,beta = pair
     previous = Ref{blas.cublasPointerMode_t}()
     blas.cublasGetPointerMode_v2(handle,previous)
     old = previous[]
-    blas.cublasSetPointerMode_v2(handle,blas.CUBLAS_POINTER_MODE_HOST)
+    old == blas.CUBLAS_POINTER_MODE_DEVICE && return f(handle,alpha,beta)
+    blas.cublasSetPointerMode_v2(handle,blas.CUBLAS_POINTER_MODE_DEVICE)
     try
-        return f(handle,Ref(one(T)),Ref(zero(T)))
+        return f(handle,alpha,beta)
     finally
         blas.cublasSetPointerMode_v2(handle,old)
     end
 end
 
-# cuBLAS's convenience GEMM copies numeric alpha and beta into device
-# allocations. Host pointer mode keeps these constants on the host.
+# Numbers passed to cuBLAS's public gemm! would be uploaded on every call,
+# and gemm! follows the caller's math mode.
 function _cuda_lg_gemm!(handle,alpha,beta,out::AbstractMatrix{T},a::AbstractMatrix{T},
                         b::AbstractMatrix{T},transpose_a::Bool) where {T<:Union{Float16,Float32}}
     blas = CUDA.CUBLAS
@@ -145,8 +167,8 @@ function _cuda_lg_gemm!(handle,alpha,beta,out::AbstractMatrix{T},a::AbstractMatr
     dtype = convert(blas.cudaDataType,T)
     compute = T === Float32 ? blas.CUBLAS_COMPUTE_32F : blas.CUBLAS_COMPUTE_16F
     GC.@preserve a b out alpha beta begin
-        ap = Ptr{Cvoid}(Base.unsafe_convert(Ptr{T},alpha))
-        bp = Ptr{Cvoid}(Base.unsafe_convert(Ptr{T},beta))
+        ap = Base.unsafe_convert(CUDA.CuPtr{Cvoid},alpha)
+        bp = Base.unsafe_convert(CUDA.CuPtr{Cvoid},beta)
         blas.cublasGemmEx(handle,transa,blas.CUBLAS_OP_N,size(out,1),size(out,2),size(b,1),
                           ap,pointer(a),dtype,stride(a,2),pointer(b),dtype,stride(b,2),
                           bp,pointer(out),dtype,stride(out,2),compute,blas.CUBLAS_GEMM_DEFAULT)
@@ -161,7 +183,7 @@ function cuda_sdpa!(out,q,k,v,scratch;num_heads::Int=4,
     nk == 0 && return fill!(out,0.0f0)
     tile = size(scratch,2)
     _cuda_with_blas_math(true) do
-        _cuda_lg_with_host_scalars(Float32) do handle,alpha,beta
+        _cuda_with_gemm_scalars(Float32) do handle,alpha,beta
             for h in 1:num_heads
                 rows = ((h-1)*hd+1):(h*hd)
                 kh,vh = view(k,rows,:),view(v,rows,:)
