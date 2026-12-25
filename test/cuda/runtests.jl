@@ -59,6 +59,346 @@ end
     @test success(cmd)
 end
 
+@testset "CUDA GEMMs" begin
+    CUDA.allowscalar(false)
+    ext = NeuralFeatures._cuda_ext()
+    backend = NeuralFeatures.CUDABackend(; device = 0)
+    blas = CUDA.CUBLAS
+    la = NeuralFeatures.LinearAlgebra
+
+    # Attention against CPU reference
+    q = reshape(Float32[(mod(11i, 31) - 15) / 16 for i in 1:40], 8, 5)
+    k = reshape(Float32[(mod(11i + 3, 31) - 15) / 16 for i in 1:32], 8, 4)
+    v = reshape(Float32[(mod(11i + 7, 31) - 15) / 16 for i in 1:32], 8, 4)
+    scale = inv(sqrt(4.0f0))
+    ref_sdpa = similar(q)
+    NeuralFeatures.sdpa!(ref_sdpa, q, k, v, zeros(Float32, 6, 3); num_heads = 2, scale)
+
+    dq, dk, dv = CUDA.CuArray(q), CUDA.CuArray(k), CUDA.CuArray(v)
+    scratch32 = CUDA.zeros(Float32, 6, 3)
+    probs32 = CUDA.zeros(Float32, 6, 3)
+    out_sdpa = CUDA.CuMatrix{Float32}(undef, size(q))
+    @test maximum(abs, Array(ext.cuda_sdpa!(out_sdpa, dq, dk, dv, scratch32; num_heads = 2, scale)) .- ref_sdpa) <= 1f-6
+    fill!(out_sdpa, 0.0f0)
+    @test maximum(abs, Array(ext.cuda_roma_sdpa!(out_sdpa, dq, dk, dv, scratch32, probs32; num_heads = 2, scale)) .- ref_sdpa) <= 1f-6
+
+    dq16, dk16, dv16 = CUDA.CuArray(Float16.(q)), CUDA.CuArray(Float16.(k)), CUDA.CuArray(Float16.(v))
+    probs16 = CUDA.zeros(Float16, 6, 3)
+    out_sdpa16 = CUDA.CuMatrix{Float16}(undef, size(q))
+    @test maximum(abs, Float32.(Array(ext.cuda_roma_sdpa!(out_sdpa16, dq16, dk16, dv16, scratch32, probs16; num_heads = 2, scale))) .- ref_sdpa) <= 2f-3
+
+    # Linear and LightGlue matrix products against CPU reference
+    w = reshape(Float32[(mod(13i, 31) - 15) / 16 for i in 1:42], 7, 6)
+    wt = Matrix(la.transpose(w))
+    x = reshape(Float32[(mod(7i + 5, 31) - 15) / 16 for i in 1:30], 6, 5)
+    ref_lin = w * x
+    dw, dwt, dx = CUDA.CuArray(w), CUDA.CuArray(wt), CUDA.CuArray(x)
+    dwt_t = la.transpose(dwt)
+    out_lin = CUDA.CuMatrix{Float32}(undef, size(ref_lin))
+    @test maximum(abs, Array(ext.cuda_roma_linear!(out_lin, dx, dw, nothing)) .- ref_lin) <= 1f-6
+    fill!(out_lin, 0.0f0)
+    @test maximum(abs, Array(ext._lg_mul!(backend, out_lin, dw, dx)) .- ref_lin) <= 1f-6
+    fill!(out_lin, 0.0f0)
+    @test maximum(abs, Array(ext._lg_mul!(backend, out_lin, dwt_t, dx)) .- ref_lin) <= 1f-6
+
+    dw16, dx16 = CUDA.CuArray(Float16.(w)), CUDA.CuArray(Float16.(x))
+    out_lin16 = CUDA.CuMatrix{Float16}(undef, size(ref_lin))
+    @test isapprox(Float32.(Array(ext._lg_mul!(backend, out_lin16, dw16, dx16))), ref_lin; atol = 1f-2, rtol = 1f-2)
+
+    # Precision does not follow the caller's math mode (TF32 rounds 128 * 1.000244140625f0 to 128f0)
+    prev_math_mode = CUDA.math_mode()
+    prev_math_precision = CUDA.math_precision()
+    CUDA.math_mode!(CUDA.FAST_MATH; precision = :TensorFloat32)
+    try
+        a_prec = CUDA.fill(1.000244140625f0, 128, 128)
+        b_prec = CUDA.fill(1.0f0, 128, 128)
+        c_prec = CUDA.CuMatrix{Float32}(undef, 128, 128)
+        @test all(==(128.03125f0), Array(ext.cuda_roma_linear!(c_prec, b_prec, a_prec, nothing; pedantic = true)))
+        fill!(c_prec, 0.0f0)
+        @test all(==(128.03125f0), Array(ext.cuda_roma_linear!(c_prec, b_prec, a_prec, nothing; pedantic = false)))
+        fill!(c_prec, 0.0f0)
+        @test all(==(128.03125f0), Array(ext._lg_mul!(backend, c_prec, a_prec, b_prec)))
+    finally
+        CUDA.math_mode!(prev_math_mode; precision = prev_math_precision)
+    end
+
+    # Warm calls perform no GPU allocations
+    CUDA.synchronize()
+    @test CUDA.@allocated(ext.cuda_roma_linear!(out_lin, dx, dw, nothing)) == 0
+    @test CUDA.@allocated(ext._lg_mul!(backend, out_lin, dw, dx)) == 0
+    @test CUDA.@allocated(ext._lg_mul!(backend, out_lin, dwt_t, dx)) == 0
+    @test CUDA.@allocated(ext._lg_mul!(backend, out_lin16, dw16, dx16)) == 0
+    @test CUDA.@allocated(ext.cuda_sdpa!(out_sdpa, dq, dk, dv, scratch32; num_heads = 2, scale)) == 0
+    @test CUDA.@allocated(ext.cuda_roma_sdpa!(out_sdpa, dq, dk, dv, scratch32, probs32; num_heads = 2, scale)) == 0
+    @test CUDA.@allocated(ext.cuda_roma_sdpa!(out_sdpa16, dq16, dk16, dv16, scratch32, probs16; num_heads = 2, scale)) == 0
+
+    # The first call in a task waits for the scalar upload, so another stream can read it
+    fetch(Threads.@spawn begin
+        slow = CUDA.rand(Float32, 4096, 4096)
+        slow_out = similar(slow)
+        la.mul!(slow_out, slow, slow)
+        CUDA.synchronize()
+        for _ in 1:8
+            la.mul!(slow_out, slow, slow)
+        end
+        queued = !CUDA.isdone(CUDA.stream())
+        finished = ext._cuda_with_gemm_scalars((h, a, b) -> CUDA.isdone(CUDA.stream()), Float32)
+        CUDA.unsafe_free!(slow); CUDA.unsafe_free!(slow_out)
+        @test queued
+        @test finished
+    end)
+
+    # Handle pointer mode and math mode are preserved on success and throw
+    get_ptr_mode(h) = (r = Ref{blas.cublasPointerMode_t}(); blas.cublasGetPointerMode_v2(h, r); r[])
+    get_math_mode(h) = (r = Ref{UInt32}(); blas.cublasGetMathMode(h, r); r[])
+    handle = blas.handle()
+    orig_ptr = get_ptr_mode(handle)
+    orig_math = get_math_mode(handle)
+    ext.cuda_roma_linear!(out_lin, dx, dw, nothing)
+    @test get_ptr_mode(handle) == orig_ptr
+    @test get_math_mode(handle) == orig_math
+    ext.cuda_sdpa!(out_sdpa, dq, dk, dv, scratch32; num_heads = 2, scale)
+    @test get_ptr_mode(handle) == orig_ptr
+    @test get_math_mode(handle) == orig_math
+    @test_throws ErrorException ext._cuda_with_gemm_scalars((h, a, b) -> error("boom"), Float32)
+    @test get_ptr_mode(handle) == orig_ptr
+    @test get_math_mode(handle) == orig_math
+    @test_throws ErrorException ext._cuda_with_blas_math(() -> error("boom"), true)
+    @test get_math_mode(handle) == orig_math
+    @test_throws ErrorException ext._cuda_with_blas_math(() -> error("boom"), false)
+    @test get_math_mode(handle) == orig_math
+
+    blas.cublasSetPointerMode_v2(handle, blas.CUBLAS_POINTER_MODE_HOST)
+    try
+        @test ext._cuda_with_gemm_scalars((h, a, b) -> get_ptr_mode(h), Float32) == blas.CUBLAS_POINTER_MODE_DEVICE
+        @test get_ptr_mode(handle) == blas.CUBLAS_POINTER_MODE_HOST
+        @test_throws ErrorException ext._cuda_with_gemm_scalars((h, a, b) -> error("boom"), Float32)
+        @test get_ptr_mode(handle) == blas.CUBLAS_POINTER_MODE_HOST
+    finally
+        blas.cublasSetPointerMode_v2(handle, orig_ptr)
+    end
+
+    blas.cublasSetMathMode(handle, blas.CUBLAS_DEFAULT_MATH)
+    try
+        default_bits = get_math_mode(handle)
+        @test_throws ErrorException ext._cuda_with_blas_math(() -> error("boom"), true)
+        @test get_math_mode(handle) == default_bits
+    finally
+        blas.cublasSetMathMode(handle, reinterpret(blas.cublasMath_t, orig_math))
+    end
+
+    # Second context on the same GPU uses its own scalars without disturbing the primary context
+    primary_ctx = CUDA.context()
+    primary_pair = ext._cuda_with_gemm_scalars((h, a, b) -> (a, b), Float32)
+    foreign_res, restored = _with_foreign_context() do
+        fq = CUDA.CuArray(q)
+        fk = CUDA.CuArray(k)
+        fv = CUDA.CuArray(v)
+        fscratch = CUDA.zeros(Float32, 6, 3)
+        fout = CUDA.CuMatrix{Float32}(undef, size(q))
+        ext.cuda_sdpa!(fout, fq, fk, fv, fscratch; num_heads = 2, scale)
+        fpair_distinct = ext._cuda_with_gemm_scalars((h, a, b) -> (a, b) !== primary_pair, Float32)
+        CUDA.synchronize()
+        (Array(fout), fpair_distinct)
+    end
+    @test restored
+    @test CUDA.context() == primary_ctx
+    @test foreign_res[2]
+    @test maximum(abs, foreign_res[1] .- ref_sdpa) <= 1f-6
+    fill!(out_sdpa, 0.0f0)
+    @test maximum(abs, Array(ext.cuda_sdpa!(out_sdpa, dq, dk, dv, scratch32; num_heads = 2, scale)) .- ref_sdpa) <= 1f-6
+end
+
+function _roma_fake_prepared_model(ext, ::Type{T}, precision) where {T<:Union{Float32,Float16}}
+    a0(S) = CUDA.CuArray{S,4}(undef, 0, 0, 0, 0)
+    m0(S) = CUDA.CuMatrix{S}(undef, 0, 0)
+    v0(S) = CUDA.CuVector{S}(undef, 0)
+    conv(S) = ext.XFeatCUDAConvLayer{S}(a0(S), a0(S), (1, 1), (0, 0))
+    c_t, c_f32 = conv(T), conv(Float32)
+    m_t, v_t = m0(T), v0(T)
+    V = typeof(v_t)
+    vgg = ext.RoMaVGG19CUDAWeights{T}((c_t, c_t), (c_t, c_t), (c_t, c_t, c_t, c_t), (c_t, c_t, c_t, c_t))
+    d_blk = ext.RoMaTransformerBlockCUDAWeights{T,V,V}(
+        v_t, v_t, m_t, v_t, m_t, v_t, m_t, v_t, m_t, v_t, v_t, v_t, v_t, m_t, v_t, m_t, v_t, v_t)
+    dec_blk = ext.RoMaTransformerBlockCUDAWeights{T,Nothing,Nothing}(
+        v_t, v_t, m_t, nothing, m_t, nothing, m_t, nothing, m_t, v_t, nothing, v_t, v_t, m_t, v_t, m_t, v_t, nothing)
+    dino = ext.RoMaDINOv2CUDAWeights{T,V}(a0(T), a0(T), v_t, v_t, a0(T), ntuple(_ -> d_blk, 24), v_t, v_t)
+    rblk = ext.RoMaConvRefinerBlockCUDAWeights{T}(c_t, c_t)
+    ref = ext.RoMaConvRefinerCUDAWeights{T}(0, m0(Float32), v0(Float32), rblk, ntuple(_ -> rblk, 8), c_f32)
+    weights = ext.RoMaCUDAWeights{T,typeof(dino)}(
+        vgg, dino, c_t, c_t, c_t, c_t, c_t, m0(Float32), v0(Float32),
+        ntuple(_ -> dec_blk, 5), m0(Float32), v0(Float32), ref, ref, ref, ref, ref, T === Float32)
+    spec = NeuralFeatures.RoMa(; variant = :outdoor, coarse_size = (112, 140), upsample_size = (112, 140), upsample = false)
+    ctx = NeuralFeatures.InferenceContext(NeuralFeatures.CUDABackend(; device = 0); precision = precision)
+    return NeuralFeatures.PreparedModel{NeuralFeatures.RoMa,NeuralFeatures.CUDABackend,typeof(precision),typeof(weights)}(spec, ctx, weights)
+end
+
+@testset "CUDA cuDNN RoMa attention" begin
+    CUDA.allowscalar(false)
+    ext = NeuralFeatures._cuda_ext()
+    empty32 = CUDA.CuMatrix{Float32}(undef, 0, 0)
+    empty16 = CUDA.CuMatrix{Float16}(undef, 0, 0)
+
+    # cuDNN's attention needs an Ampere GPU or newer; RoMa keeps the tiled attention on older ones.
+    capable = CUDA.capability(CUDA.device()) >= v"8.0"
+    capable || _record_skip!("CUDA cuDNN RoMa attention", "needs compute capability 8.0")
+    for (hd, num_heads, ntok, scale) in ((64, 16, 257, 0.125f0), (128, 8, 256, inv(sqrt(128.0f0))))
+        capable || continue
+        d = hd * num_heads
+        q16 = Float16[Float32(sin(0.13f0 * i + 0.37f0 * j)) for i in 1:d, j in 1:ntok]
+        k16 = Float16[Float32(cos(0.29f0 * i + 0.11f0 * j)) for i in 1:d, j in 1:ntok]
+        v16 = Float16[Float32(sin(0.19f0 * i - 0.23f0 * j)) for i in 1:d, j in 1:ntok]
+        ref = Matrix{Float32}(undef, d, ntok)
+        NeuralFeatures.sdpa!(ref, Float32.(q16), Float32.(k16), Float32.(v16),
+                             zeros(Float32, ntok, min(ntok, 64)); num_heads, scale)
+
+        dq16, dk16, dv16 = CUDA.CuArray(q16), CUDA.CuArray(k16), CUDA.CuArray(v16)
+        out_old = CUDA.CuMatrix{Float16}(undef, d, ntok)
+        out_cudnn = CUDA.CuMatrix{Float16}(undef, d, ntok)
+        scratch32 = CUDA.CuMatrix{Float32}(undef, ntok, min(ntok, 64))
+        probs16 = CUDA.CuMatrix{Float16}(undef, ntok, min(ntok, 64))
+
+        ext.cuda_roma_sdpa!(out_old, dq16, dk16, dv16, scratch32, probs16; num_heads, scale, pedantic = false)
+        @test ext._roma_cudnn_attention_supported(out_cudnn, dq16, dk16, dv16; num_heads)
+        ext.cuda_roma_sdpa!(out_cudnn, dq16, dk16, dv16, empty32, empty16; num_heads, scale, pedantic = false, use_cudnn = true)
+        @test maximum(abs, Float32.(Array(out_cudnn)) .- ref) <= 5f-3
+        @test maximum(abs, Float32.(Array(out_cudnn)) .- Float32.(Array(out_old))) <= 5f-3
+
+        CUDA.synchronize()
+        @test CUDA.@allocated(ext.cuda_roma_sdpa!(out_cudnn, dq16, dk16, dv16, empty32, empty16;
+                                                  num_heads, scale, pedantic = false, use_cudnn = true)) == 0
+
+        # Peaked scores (logit ~512 for hd=64, ~362 for hd=128) require max subtraction in softmax.
+        qp = fill(Float16(0.05f0), d, ntok)
+        kp = fill(Float16(0.05f0), d, ntok)
+        for t in 1:ntok, h in 1:num_heads
+            qp[(h - 1) * hd + mod1(t, hd), t] = Float16(64)
+        end
+        for j in 1:hd, h in 1:num_heads
+            kp[(h - 1) * hd + j, j] = Float16(64)
+        end
+        ref_p = Matrix{Float32}(undef, d, ntok)
+        NeuralFeatures.sdpa!(ref_p, Float32.(qp), Float32.(kp), Float32.(v16),
+                             zeros(Float32, ntok, min(ntok, 64)); num_heads, scale)
+        dqp, dkp = CUDA.CuArray(qp), CUDA.CuArray(kp)
+        ext.cuda_roma_sdpa!(out_old, dqp, dkp, dv16, scratch32, probs16; num_heads, scale, pedantic = false)
+        ext.cuda_roma_sdpa!(out_cudnn, dqp, dkp, dv16, empty32, empty16; num_heads, scale, pedantic = true, use_cudnn = true)
+        cudnn_p = Float32.(Array(out_cudnn))
+        @test all(isfinite, cudnn_p)
+        @test maximum(abs, cudnn_p .- ref_p) <= 5f-3
+        @test maximum(abs, cudnn_p .- Float32.(Array(out_old))) <= 5f-3
+
+        # Empty inputs and shape errors match the tiled path even with empty scratch.
+        empty_q = CUDA.CuMatrix{Float16}(undef, d, 0)
+        empty_out = CUDA.CuMatrix{Float16}(undef, d, 0)
+        @test ext.cuda_roma_sdpa!(empty_out, empty_q, dk16, dv16, empty32, empty16;
+                                  num_heads, scale, use_cudnn = true) === empty_out
+        zero_out = CUDA.fill(Float16(3), d, ntok)
+        @test iszero(Array(ext.cuda_roma_sdpa!(zero_out, dq16, empty_q, empty_q, empty32, empty16;
+                                               num_heads, scale, use_cudnn = true)))
+        @test_throws ArgumentError ext.cuda_roma_sdpa!(out_cudnn, dq16, dk16, dv16, empty32, empty16;
+                                                       num_heads = 3, scale, use_cudnn = true)
+        @test_throws DimensionMismatch ext.cuda_roma_sdpa!(CUDA.CuMatrix{Float16}(undef, d, ntok + 1),
+                                                           dq16, dk16, dv16, empty32, empty16;
+                                                           num_heads, scale, use_cudnn = true)
+        @test_throws DimensionMismatch ext.cuda_roma_sdpa!(out_cudnn, dq16,
+                                                           CUDA.CuMatrix{Float16}(undef, d, ntok - 1),
+                                                           dv16, empty32, empty16;
+                                                           num_heads, scale, use_cudnn = true)
+
+        # Second task with PEDANTIC_MATH and a non-default stream.
+        CUDA.synchronize()
+        task_res, task_alloc = fetch(Threads.@spawn begin
+            prev_mode = CUDA.math_mode()
+            prev_prec = CUDA.math_precision()
+            CUDA.math_mode!(CUDA.PEDANTIC_MATH)
+            try
+                s = CUDA.CuStream()
+                CUDA.stream!(s) do
+                    local_out = CUDA.CuMatrix{Float16}(undef, d, ntok)
+                    ext.cuda_roma_sdpa!(local_out, dq16, dk16, dv16, empty32, empty16;
+                                        num_heads, scale, pedantic = true, use_cudnn = true)
+                    CUDA.synchronize(s)
+                    alloc = CUDA.@allocated ext.cuda_roma_sdpa!(local_out, dq16, dk16, dv16, empty32, empty16;
+                                                                num_heads, scale, pedantic = true, use_cudnn = true)
+                    CUDA.synchronize(s)
+                    (Array(local_out), alloc)
+                end
+            finally
+                CUDA.math_mode!(prev_mode; precision = prev_prec)
+            end
+        end)
+        @test maximum(abs, Float32.(task_res) .- ref) <= 5f-3
+        @test task_alloc == 0
+    end
+
+    # Unsupported head sizes, Float32, and empty keys fall back.
+    q12 = Float16[Float32(sin(0.17f0 * i + 0.23f0 * j)) for i in 1:24, j in 1:16]
+    k12 = Float16[Float32(cos(0.11f0 * i + 0.31f0 * j)) for i in 1:24, j in 1:16]
+    v12 = Float16[Float32(sin(0.29f0 * i - 0.13f0 * j)) for i in 1:24, j in 1:16]
+    dq12, dk12, dv12 = CUDA.CuArray(q12), CUDA.CuArray(k12), CUDA.CuArray(v12)
+    out12 = CUDA.CuMatrix{Float16}(undef, 24, 16)
+    @test !ext._roma_cudnn_attention_supported(out12, dq12, dk12, dv12; num_heads = 2)
+    @test !ext._roma_cudnn_attention_supported(CUDA.CuMatrix{Float16}(undef, 264, 16),
+                                               CUDA.CuMatrix{Float16}(undef, 264, 16),
+                                               CUDA.CuMatrix{Float16}(undef, 264, 16),
+                                               CUDA.CuMatrix{Float16}(undef, 264, 16); num_heads = 1)
+    @test !ext._roma_cudnn_attention_supported(CUDA.CuMatrix{Float32}(undef, 1024, 16),
+                                               CUDA.CuMatrix{Float32}(undef, 1024, 16),
+                                               CUDA.CuMatrix{Float32}(undef, 1024, 16),
+                                               CUDA.CuMatrix{Float32}(undef, 1024, 16); num_heads = 16)
+    @test !ext._roma_cudnn_attention_supported(out12, dq12,
+                                               CUDA.CuMatrix{Float16}(undef, 24, 0),
+                                               CUDA.CuMatrix{Float16}(undef, 24, 0); num_heads = 2)
+    ref12 = Matrix{Float32}(undef, 24, 16)
+    scale12 = inv(sqrt(12.0f0))
+    NeuralFeatures.sdpa!(ref12, Float32.(q12), Float32.(k12), Float32.(v12), zeros(Float32, 16, 16); num_heads = 2, scale = scale12)
+    use12 = ext._roma_cudnn_attention_supported(out12, dq12, dk12, dv12; num_heads = 2)
+    ext.cuda_roma_sdpa!(out12, dq12, dk12, dv12, CUDA.CuMatrix{Float32}(undef, 16, 16), CUDA.CuMatrix{Float16}(undef, 16, 16);
+                        num_heads = 2, scale = scale12, pedantic = false, use_cudnn = use12)
+    @test maximum(abs, Float32.(Array(out12)) .- ref12) <= 5f-3
+
+    # A workspace uses cuDNN where supported and then has no scratch for the tiled attention.
+    fake_mp = _roma_fake_prepared_model(ext, Float16, NeuralFeatures.MixedPrecision(NeuralFeatures.FP16(), NeuralFeatures.FP32()))
+    ws_def = NeuralFeatures.workspace(fake_mp; height = 112, width = 140)
+    enc_ok = ext._roma_cudnn_attention_supported(ws_def.dino_attn, ws_def.dino_q, ws_def.dino_k, ws_def.dino_v; num_heads = 16)
+    dec_ok = ext._roma_cudnn_attention_supported(ws_def.dec_attn, ws_def.dec_q, ws_def.dec_k, ws_def.dec_v; num_heads = 8)
+    @test ws_def.dino_cudnn_attention == enc_ok
+    @test ws_def.dec_cudnn_attention == dec_ok
+    @test isempty(ws_def.dino_sdpa_scratch) == enc_ok
+    @test isempty(ws_def.dino_sdpa_scratch_t) == enc_ok
+    @test isempty(ws_def.dec_sdpa_scratch) == dec_ok
+    @test isempty(ws_def.dec_sdpa_scratch_t) == dec_ok
+    cached = ext._roma_cache_dino_cuda(Float16, 140, 112)
+    @test cached.dino_cudnn_attention == enc_ok
+    @test isempty(cached.dino_sdpa_scratch) == isempty(cached.dino_sdpa_scratch_t) == enc_ok
+    ws_tiled = ext.roma_cuda_workspace(fake_mp, 112, 140; cudnn_attention = false)
+    @test !ws_tiled.dino_cudnn_attention && !ws_tiled.dec_cudnn_attention
+    @test size(ws_tiled.dino_sdpa_scratch) == size(ws_tiled.dino_sdpa_scratch_t) == (size(ws_tiled.dino_k, 2), 64)
+    @test size(ws_tiled.dec_sdpa_scratch) == size(ws_tiled.dec_sdpa_scratch_t) == (size(ws_tiled.dec_k, 2), 64)
+    fill!(ws_def.dino_q, Float16(0.1f0)); fill!(ws_def.dino_k, Float16(0.1f0)); fill!(ws_def.dino_v, Float16(0.2f0))
+    fill!(ws_def.dec_q, Float16(0.1f0)); fill!(ws_def.dec_k, Float16(0.1f0)); fill!(ws_def.dec_v, Float16(0.2f0))
+    ext.cuda_roma_sdpa!(ws_def.dino_attn, ws_def.dino_q, ws_def.dino_k, ws_def.dino_v,
+                        ws_def.dino_sdpa_scratch, ws_def.dino_sdpa_scratch_t;
+                        num_heads = 16, scale = 0.125f0, pedantic = false, use_cudnn = ws_def.dino_cudnn_attention)
+    ext.cuda_roma_sdpa!(ws_def.dec_attn, ws_def.dec_q, ws_def.dec_k, ws_def.dec_v,
+                        ws_def.dec_sdpa_scratch, ws_def.dec_sdpa_scratch_t;
+                        num_heads = 8, scale = inv(sqrt(128.0f0)), pedantic = false, use_cudnn = ws_def.dec_cudnn_attention)
+    CUDA.synchronize()
+    @test CUDA.@allocated(ext.cuda_roma_sdpa!(ws_def.dino_attn, ws_def.dino_q, ws_def.dino_k, ws_def.dino_v,
+                                              ws_def.dino_sdpa_scratch, ws_def.dino_sdpa_scratch_t;
+                                              num_heads = 16, scale = 0.125f0, pedantic = false, use_cudnn = ws_def.dino_cudnn_attention)) == 0
+    @test CUDA.@allocated(ext.cuda_roma_sdpa!(ws_def.dec_attn, ws_def.dec_q, ws_def.dec_k, ws_def.dec_v,
+                                              ws_def.dec_sdpa_scratch, ws_def.dec_sdpa_scratch_t;
+                                              num_heads = 8, scale = inv(sqrt(128.0f0)), pedantic = false, use_cudnn = ws_def.dec_cudnn_attention)) == 0
+
+    fake_f32 = _roma_fake_prepared_model(ext, Float32, NeuralFeatures.FP32())
+    ws32 = NeuralFeatures.workspace(fake_f32; height = 112, width = 140)
+    @test !ws32.dino_cudnn_attention && !ws32.dec_cudnn_attention
+    @test !isempty(ws32.dino_sdpa_scratch) && ws32.dino_sdpa_scratch_t === ws32.dino_sdpa_scratch
+    @test !isempty(ws32.dec_sdpa_scratch) && ws32.dec_sdpa_scratch_t === ws32.dec_sdpa_scratch
+end
+
 @testset "XFeat & XFeat* CUDA Parity (RTX 4070)" begin
     CUDA.allowscalar(false)
     dl_dir = joinpath(@__DIR__, "..", "fixtures", "downloads")

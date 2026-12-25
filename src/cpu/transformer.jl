@@ -110,29 +110,54 @@ function _check_sdpa(out, q, k, v, scratch, heads::Int)
     return d ÷ heads, nq, nk
 end
 
-function _attention_softmax!(scores::AbstractMatrix{Float32}, scale::Float32)
-    @inbounds for j in axes(scores, 2)
+# `exp` for x <= 0 or NaN without branches, so loops over it vectorize. The reduction and
+# polynomial are those of `exp(::Float32)` in Base, and so are the results, except that
+# subnormal ones become zero: they are common in trained models, never change a sum of
+# ordinary values, and make the following matrix product many times slower.
+@inline function _exp_nonpositive(x::Float32)
+    tiny = x < -87.33654f0  # log(floatmin(Float32))
+    shifted = x * 1.442695f0 + 1.2582912f7  # adding 1.5 * 2^23 leaves n in the low bits
+    n = shifted - 1.2582912f7
+    r = muladd(n, -0.69314575f0, x)
+    r = muladd(n, -1.4286068f-6, r)
+    p = evalpoly(r, (1.0f0, 1.0f0, 0.5f0, 0.16666667f0, 0.041666217f0, 0.008333249f0,
+                     0.001394858f0, 0.00019924171f0))
+    biased = reinterpret(Int32, shifted) + Int32(127)
+    return ifelse(tiny, 0.0f0, p * reinterpret(Float32, biased << 23))
+end
+
+function _attention_softmax_cols!(lo::Int, hi::Int, scores::AbstractMatrix{Float32}, nk::Int, scale::Float32)
+    @inbounds for j in lo:hi
         high = -Inf32
-        for i in axes(scores, 1)
-            v = scores[i, j] * scale
-            scores[i, j] = v
-            high = max(high, v)
+        @simd for i in 1:nk
+            high = max(high, scores[i, j] * scale)
         end
         # Round the sum once, even when a long string of small weights follows
         # a large weight. Scores and probabilities remain Float32.
         total = 0.0
-        for i in axes(scores, 1)
-            v = exp(scores[i, j] - high)
+        @simd for i in 1:nk
+            v = _exp_nonpositive(scores[i, j] * scale - high)
             scores[i, j] = v
             total += v
         end
         reciprocal = inv(Float32(total))
-        @simd for i in axes(scores, 1)
-            scores[i, j] *= reciprocal
+        @simd for i in 1:nk
+            v = scores[i, j] * reciprocal
+            scores[i, j] = ifelse(v < floatmin(Float32), 0.0f0, v)
         end
     end
-    return scores
+    return nothing
 end
+
+const _ATTENTION_SOFTMAX_COLS = _CPUStaticRows(_attention_softmax_cols!,
+    (Ref(Matrix{Float32}(undef, 0, 0)), Ref(0), Ref(1.0f0)))
+
+_attention_softmax!(scores::Matrix{Float32}, nk::Int, cols::Int, scale::Float32) =
+    _cpu_rows!(_ATTENTION_SOFTMAX_COLS, cols, nk * cols >= 16_384, scores, nk, scale)
+
+# The worker slots hold a plain matrix, so other scratch types stay on this thread.
+_attention_softmax!(scores::AbstractMatrix{Float32}, nk::Int, cols::Int, scale::Float32) =
+    _attention_softmax_cols!(1, cols, scores, nk, scale)
 
 # Scratch is (key capacity, query tile width). Only one head and query tile
 # occupy the score buffer at once, including for rectangular cross attention.
@@ -151,7 +176,7 @@ function sdpa!(out::AbstractMatrix{Float32}, q::AbstractMatrix{Float32}, k::Abst
             hi = min(lo + tile - 1, nq)
             scores = view(scratch, 1:nk, 1:(hi-lo+1))
             LinearAlgebra.mul!(scores, transpose(kh), view(q, rows, lo:hi))
-            _attention_softmax!(scores, scale)
+            _attention_softmax!(scratch, nk, hi - lo + 1, scale)
             LinearAlgebra.mul!(view(out, rows, lo:hi), vh, scores)
         end
     end

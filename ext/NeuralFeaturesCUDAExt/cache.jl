@@ -41,17 +41,18 @@ end
 function _roma_cache_dino_cuda(::Type{T}, w::Int, h::Int) where {T}
     wp, hp = w ÷ 14, h ÷ 14
     l = wp * hp + 1
-    sdpa = CUDA.CuMatrix{Float32}(undef, l, min(l, 64))
+    q, k, v, attn = ntuple(_ -> CUDA.CuMatrix{T}(undef, 1024, l), 4)
+    use_cudnn = _roma_cudnn_attention_supported(attn, q, k, v; num_heads=16)
+    sdpa, sdpa_t = _roma_sdpa_scratch_cuda(T, use_cudnn ? 0 : l)
     return (patch_proj=CUDA.CuArray{T,4}(undef, wp, hp, 1024, 1),
             pos_interp=CUDA.CuArray{T,4}(undef, wp, hp, 1024, 1),
             dino_tokens=CUDA.CuMatrix{T}(undef, 1024, l),
-            dino_ln=CUDA.CuMatrix{T}(undef, 1024, l), dino_q=CUDA.CuMatrix{T}(undef, 1024, l),
-            dino_k=CUDA.CuMatrix{T}(undef, 1024, l), dino_v=CUDA.CuMatrix{T}(undef, 1024, l),
-            dino_attn=CUDA.CuMatrix{T}(undef, 1024, l), dino_mlp=CUDA.CuMatrix{T}(undef, 4096, l),
-            dino_sdpa_scratch=sdpa,
-            dino_sdpa_scratch_t=T === Float32 ? sdpa : CUDA.CuMatrix{T}(undef, l, min(l, 64)),
+            dino_ln=CUDA.CuMatrix{T}(undef, 1024, l), dino_q=q, dino_k=k, dino_v=v,
+            dino_attn=attn, dino_mlp=CUDA.CuMatrix{T}(undef, 4096, l),
+            dino_sdpa_scratch=sdpa, dino_sdpa_scratch_t=sdpa_t,
             dino_raw16=CUDA.CuArray{T,4}(undef, wp, hp, 1024, 1),
-            proj16_t=CUDA.CuArray{T,4}(undef, wp, hp, 512, 1))
+            proj16_t=CUDA.CuArray{T,4}(undef, wp, hp, 512, 1),
+            dino_cudnn_attention=use_cudnn)
 end
 
 function _roma_cache_pyramid_cuda!(pyr, img, rgb, w::Int, h::Int, pool_a, pool_b, weights::RoMaCUDAWeights{T}) where {T}

@@ -154,6 +154,7 @@ end
 # `pending`, not `done`, says whether workers have finished: an exception thrown into
 # a waiting caller can consume the `done` wake-up. `epoch` numbers each call, and
 # `gen` hands that number to a lane, so a repeated wake-up never runs a lane twice.
+# Lane i belongs to the i-th thread of the default pool; a call uses `lanes` lanes from `first` on.
 mutable struct _CPUStaticRows{F,R<:Tuple,A<:Tuple}
     const run::F
     const slots::R
@@ -165,20 +166,22 @@ mutable struct _CPUStaticRows{F,R<:Tuple,A<:Tuple}
     gen::Vector{Threads.Atomic{Int}}
     errors::Vector{Any}
     items::Int
+    first::Int
     lanes::Int
     epoch::Int
 end
 
 _CPUStaticRows(run::F, slots::R) where {F,R<:Tuple} =
     _CPUStaticRows(run, slots, map(getindex, slots), ReentrantLock(), Base.Event(true),
-                   Threads.Atomic{Int}(0), Base.Event[], Threads.Atomic{Int}[], Any[], 0, 0, 0)
+                   Threads.Atomic{Int}(0), Base.Event[], Threads.Atomic{Int}[], Any[], 0, 1, 0, 0)
 
 const _CPU_EMPTY_IMAGE = Array{Float32,4}(undef, 0, 0, 0, 0)
 
 @inline function _cpu_run_lane!(team::_CPUStaticRows, lane::Int)
     width, extra = divrem(team.items, team.lanes)
-    lo = (lane - 1) * width + min(lane - 1, extra) + 1
-    hi = lane * width + min(lane, extra)
+    k = lane - team.first + 1
+    lo = (k - 1) * width + min(k - 1, extra) + 1
+    hi = k * width + min(k, extra)
     team.run(lo, hi, map(getindex, team.slots)...)
     return nothing
 end
@@ -205,9 +208,14 @@ end
 function _cpu_pin_row_worker!(team::_CPUStaticRows, lane::Int, wake::Base.Event, gen::Threads.Atomic{Int},
                               cancelled::Threads.Atomic{Bool})
     # Task is sticky by default and schedule pins it to this bootstrap thread.
-    lane == 1 || schedule(Task(() -> _cpu_row_worker!(team, lane, wake, gen, cancelled)))
+    schedule(Task(() -> _cpu_row_worker!(team, lane, wake, gen, cancelled)))
     return nothing
 end
+
+# Julia delivers Ctrl-C to whatever runs on thread 1, which could kill a worker idling there and
+# hang the next call. Thread 1 is in the default pool only without an interactive pool; its lane
+# then has no worker, and only a caller on thread 1 uses it.
+_cpu_first_worker() = Threads.threadpoolsize(:interactive) == 0 ? 2 : 1
 
 @noinline function _cpu_start_rows!(team::_CPUStaticRows, starter::F = _cpu_pin_row_worker!) where {F}
     ccall(:jl_in_threaded_region, Cint, ()) == 0 || return false
@@ -219,13 +227,11 @@ end
     cancelled = Threads.Atomic{Bool}(false)
     try
         Threads.@threads :static for lane in 1:lanes
-            starter(team, lane, wakes[lane], gens[lane], cancelled)
+            lane >= _cpu_first_worker() && starter(team, lane, wakes[lane], gens[lane], cancelled)
         end
     catch err
         cancelled[] = true
-        for lane in 2:lanes
-            notify(wakes[lane])
-        end
+        foreach(notify, wakes)
         # An unrelated @threads loop can start between the check and bootstrap.
         if err isa ErrorException
             message = err.msg
@@ -245,6 +251,7 @@ function _cpu_reset_rows!(team::_CPUStaticRows)
     empty!(team.gen)
     empty!(team.errors)
     team.items = 0
+    team.first = 1
     team.lanes = 0
     team.epoch = 0
     team.pending[] = 0
@@ -255,12 +262,27 @@ end
 
 @inline _cpu_store_slots!(slots::Tuple, args::Tuple) = map((slot, arg) -> (slot[] = arg; nothing), slots, args)
 
-# Wake every worker lane of the current epoch, retrying a lane if an exception thrown
+# Choose the lanes of a call and return the one the caller runs itself: on a worker thread the
+# lane of that thread, which would otherwise have to wait for the caller, and elsewhere the first.
+function _cpu_choose_lanes!(team::_CPUStaticRows, items::Int)
+    lane = Threads.threadid() - Threads.threadpoolsize(:interactive)
+    threads = length(team.wake)
+    team.items = items
+    team.first = 1 < lane <= threads ? _cpu_first_worker() : 1
+    team.lanes = min(items, threads - team.first + 1)
+    return team.first <= lane < team.first + team.lanes ? lane : team.first
+end
+
+# Wake every other lane of the current epoch, retrying a lane if an exception thrown
 # into this task interrupts the call. Safe to repeat. Returns the first such exception.
-function _cpu_wake_lanes!(team::_CPUStaticRows)
+function _cpu_wake_lanes!(team::_CPUStaticRows, own::Int)
     caught = nothing
-    lane = 2
-    while lane <= team.lanes
+    lane = team.first
+    while lane < team.first + team.lanes
+        if lane == own
+            lane += 1
+            continue
+        end
         try
             team.gen[lane][] = team.epoch
             notify(team.wake[lane])
@@ -297,8 +319,7 @@ function _cpu_rows!(team::_CPUStaticRows, items::Int, parallel::Bool, args::Vara
             team.run(1, items, args...)
             return nothing
         end
-        team.items = items
-        team.lanes = min(items, length(team.wake))
+        own = _cpu_choose_lanes!(team, items)
         _cpu_store_slots!(team.slots, args)
         fill!(team.errors, nothing)
         team.epoch += 1
@@ -307,15 +328,24 @@ function _cpu_rows!(team::_CPUStaticRows, items::Int, parallel::Bool, args::Vara
         failure = nothing
         woken = false
         try
-            caught = _cpu_wake_lanes!(team)
+            caught = _cpu_wake_lanes!(team, own)
             woken = true
-            caught === nothing && _cpu_run_lane!(team, 1)
+            caught === nothing && _cpu_run_lane!(team, own)
         finally
-            woken || (caught = _cpu_wake_lanes!(team))
-            interrupted = _cpu_drain_lanes!(team)
-            caught === nothing && (caught = interrupted)
+            # Ctrl-C can also strike on entry to a function, before its own `try`.
+            while true
+                try
+                    woken || (caught = _cpu_wake_lanes!(team, own))
+                    woken = true
+                    interrupted = _cpu_drain_lanes!(team)
+                    caught === nothing && (caught = interrupted)
+                    break
+                catch err
+                    caught === nothing && (caught = err)
+                end
+            end
             _cpu_store_slots!(team.slots, team.idle)
-            for lane in 2:team.lanes
+            for lane in team.first:(team.first + team.lanes - 1)
                 failure === nothing && (failure = team.errors[lane])
                 team.errors[lane] = nothing
             end

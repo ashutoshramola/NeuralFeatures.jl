@@ -46,6 +46,14 @@
     NeuralFeatures._cpu_reset_rows!(team)
     @test isempty(team.wake) && team.lanes == 0 && team.pending[] == 0
 
+    # Loading the package clears every worker team, since precompilation may have saved a started one
+    teams = filter(x -> x isa NeuralFeatures._CPUStaticRows,
+                   [getglobal(NeuralFeatures, name) for name in names(NeuralFeatures; all = true) if isdefined(NeuralFeatures, name)])
+    @test length(teams) >= 11
+    foreach(t -> t.epoch += 1, teams)
+    NeuralFeatures.__init__()
+    @test all(t -> t.epoch == 0 && isempty(t.wake), teams)
+
     # FeaturePipelineWorkspace lease exclusivity
     pipe_ws = NeuralFeatures.FeaturePipelineWorkspace(NeuralFeatures.CPUWorkspace(16), nothing, Threads.Atomic{Bool}(false))
     @test NeuralFeatures._with_pipeline_lease(_ -> 99, pipe_ws) == 99

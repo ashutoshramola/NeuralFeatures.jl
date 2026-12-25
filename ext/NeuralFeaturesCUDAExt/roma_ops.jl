@@ -51,8 +51,8 @@ function _cuda_roma_gemm!(handle, alpha, beta, out, a, b, trans_a::Bool, trans_b
     algo = eltype(a) === Float16 && eltype(b) === Float16 ?
            blas.CUBLAS_GEMM_DEFAULT_TENSOR_OP : blas.CUBLAS_GEMM_DEFAULT
     GC.@preserve a b out alpha beta begin
-        ap = Ptr{Cvoid}(Base.unsafe_convert(Ptr{Float32}, alpha))
-        bp = Ptr{Cvoid}(Base.unsafe_convert(Ptr{Float32}, beta))
+        ap = Base.unsafe_convert(CUDA.CuPtr{Cvoid}, alpha)
+        bp = Base.unsafe_convert(CUDA.CuPtr{Cvoid}, beta)
         blas.cublasGemmEx(handle, ta, tb, m, n, k, ap, pointer(a), dtype_a, stride(a, 2),
                           pointer(b), dtype_b, stride(b, 2), bp, pointer(out), dtype_out,
                           stride(out, 2), blas.CUBLAS_COMPUTE_32F, algo)
@@ -70,7 +70,7 @@ function cuda_roma_linear!(out::CUDA.CuMatrix{T}, x::CUDA.CuMatrix{T}, w::CUDA.C
         fill!(out, zero(T))
     else
         _cuda_with_blas_math(pedantic) do
-            _cuda_lg_with_host_scalars(Float32) do handle, alpha, beta
+            _cuda_with_gemm_scalars(Float32) do handle, alpha, beta
                 _cuda_roma_gemm!(handle, alpha, beta, out, w, x, false, false)
             end
         end
@@ -89,9 +89,58 @@ function _cuda_roma_cast_scores!(dest, src)
     return nothing
 end
 
+function _check_roma_sdpa_shapes(out, q, k, v, num_heads::Int)
+    d, nq = size(q)
+    nk = size(k, 2)
+    num_heads > 0 && d > 0 && d % num_heads == 0 || throw(ArgumentError("invalid attention head count"))
+    size(out) == (d, nq) && size(k) == size(v) == (d, nk) || throw(DimensionMismatch("invalid attention shapes"))
+    return d ÷ num_heads, nq, nk
+end
+
+function _roma_cudnn_attention_supported(out::CUDA.CuMatrix{T}, q::CUDA.CuMatrix{T},
+                                         k::CUDA.CuMatrix{T}, v::CUDA.CuMatrix{T};
+                                         num_heads::Int) where {T<:Union{Float32,Float16}}
+    T === Float16 || return false
+    hd, nq, nk = _check_roma_sdpa_shapes(out, q, k, v, num_heads)
+    (nq == 0 || nk == 0) && return false
+    # Explicit DEFAULT_MATH: cuDNN treats Scale::Float32 as FP32 I/O, so PEDANTIC_MATH rejects Tensor Core plans.
+    return cuDNN.attention_supported(
+        reshape(out, hd, num_heads, nq, 1),
+        reshape(q, hd, num_heads, nq, 1),
+        reshape(k, hd, num_heads, nk, 1),
+        reshape(v, hd, num_heads, nk, 1);
+        deterministic=false,
+        math_mode=CUDA.DEFAULT_MATH,
+    )
+end
+
+# Scores and probabilities of the tiled attention for `tokens` keys: none where cuDNN does the work.
+function _roma_sdpa_scratch_cuda(::Type{T}, tokens::Int) where {T<:Union{Float32,Float16}}
+    scores = CUDA.CuMatrix{Float32}(undef, tokens, min(tokens, 64))
+    return scores, T === Float32 ? scores : CUDA.CuMatrix{T}(undef, tokens, min(tokens, 64))
+end
+
+function _cuda_roma_cudnn_sdpa!(out::CUDA.CuMatrix{Float16}, q::CUDA.CuMatrix{Float16},
+                                k::CUDA.CuMatrix{Float16}, v::CUDA.CuMatrix{Float16}; num_heads::Int, scale::Float32)
+    hd, nq, nk = _check_roma_sdpa_shapes(out, q, k, v, num_heads)
+    nq == 0 && return out
+    nk == 0 && return fill!(out, zero(Float16))
+    cuDNN.attention!(
+        reshape(out, hd, num_heads, nq, 1),
+        reshape(q, hd, num_heads, nq, 1),
+        reshape(k, hd, num_heads, nk, 1),
+        reshape(v, hd, num_heads, nk, 1);
+        scale,
+        deterministic=false,
+        math_mode=CUDA.DEFAULT_MATH,
+    )
+    return out
+end
+
 function cuda_roma_sdpa!(out::CUDA.CuMatrix{T}, q::CUDA.CuMatrix{T}, k::CUDA.CuMatrix{T}, v::CUDA.CuMatrix{T},
                           scores_scratch::CUDA.CuMatrix{Float32}, scores_t_scratch::CUDA.CuMatrix{T};
-                          num_heads::Int, scale::Float32, pedantic::Bool=true) where {T<:Union{Float32,Float16}}
+                          num_heads::Int, scale::Float32, pedantic::Bool=true, use_cudnn::Bool=false) where {T<:Union{Float32,Float16}}
+    use_cudnn && T === Float16 && return _cuda_roma_cudnn_sdpa!(out, q, k, v; num_heads, scale)
     hd, nq, nk = NeuralFeatures._check_sdpa(out, q, k, v, scores_scratch, num_heads)
     nq == 0 && return out
     nk == 0 && return fill!(out, zero(T))
@@ -102,7 +151,7 @@ function cuda_roma_sdpa!(out::CUDA.CuMatrix{T}, q::CUDA.CuMatrix{T}, k::CUDA.CuM
     end
     tile = T === Float32 ? size(scores_scratch, 2) : min(size(scores_scratch, 2), size(scores_t_scratch, 2))
     _cuda_with_blas_math(pedantic) do
-        _cuda_lg_with_host_scalars(Float32) do handle, alpha, beta
+        _cuda_with_gemm_scalars(Float32) do handle, alpha, beta
             for h in 1:num_heads
                 rows = ((h - 1) * hd + 1):(h * hd)
                 kh, vh = view(k, rows, :), view(v, rows, :)
@@ -196,7 +245,7 @@ function cuda_roma_gp_posterior!(out::CUDA.CuArray{Float32,4}, f1::CUDA.CuArray{
     CUDA.@cuda threads=_CUDA_OPERATOR_THREADS blocks=cld(L2, _CUDA_OPERATOR_THREADS) _cuda_roma_gp_norm_kernel!(norm2_buf, b)
     CUDA.@cuda threads=_CUDA_OPERATOR_THREADS blocks=cld(length(rhs), _CUDA_OPERATOR_THREADS) _cuda_roma_gp_basis_kernel!(rhs, pos_w, pos_b, W, H)
     _cuda_with_blas_math(true) do
-        _cuda_lg_with_host_scalars(Float32) do handle, alpha, beta
+        _cuda_with_gemm_scalars(Float32) do handle, alpha, beta
             _cuda_roma_gemm!(handle, alpha, beta, kyy, b, b, false, true)
             _cuda_roma_gemm!(handle, alpha, beta, kxy, a, b, false, true)
             CUDA.@cuda threads=_CUDA_OPERATOR_THREADS blocks=cld(length(kyy), _CUDA_OPERATOR_THREADS) _cuda_roma_gp_kernelize!(
