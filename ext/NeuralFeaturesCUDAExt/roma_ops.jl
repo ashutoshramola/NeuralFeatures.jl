@@ -89,9 +89,58 @@ function _cuda_roma_cast_scores!(dest, src)
     return nothing
 end
 
+function _check_roma_sdpa_shapes(out, q, k, v, num_heads::Int)
+    d, nq = size(q)
+    nk = size(k, 2)
+    num_heads > 0 && d > 0 && d % num_heads == 0 || throw(ArgumentError("invalid attention head count"))
+    size(out) == (d, nq) && size(k) == size(v) == (d, nk) || throw(DimensionMismatch("invalid attention shapes"))
+    return d ÷ num_heads, nq, nk
+end
+
+function _roma_cudnn_attention_supported(out::CUDA.CuMatrix{T}, q::CUDA.CuMatrix{T},
+                                         k::CUDA.CuMatrix{T}, v::CUDA.CuMatrix{T};
+                                         num_heads::Int) where {T<:Union{Float32,Float16}}
+    T === Float16 || return false
+    hd, nq, nk = _check_roma_sdpa_shapes(out, q, k, v, num_heads)
+    (nq == 0 || nk == 0) && return false
+    # Explicit DEFAULT_MATH: cuDNN treats Scale::Float32 as FP32 I/O, so PEDANTIC_MATH rejects Tensor Core plans.
+    return cuDNN.attention_supported(
+        reshape(out, hd, num_heads, nq, 1),
+        reshape(q, hd, num_heads, nq, 1),
+        reshape(k, hd, num_heads, nk, 1),
+        reshape(v, hd, num_heads, nk, 1);
+        deterministic=false,
+        math_mode=CUDA.DEFAULT_MATH,
+    )
+end
+
+# Scores and probabilities of the tiled attention for `tokens` keys: none where cuDNN does the work.
+function _roma_sdpa_scratch_cuda(::Type{T}, tokens::Int) where {T<:Union{Float32,Float16}}
+    scores = CUDA.CuMatrix{Float32}(undef, tokens, min(tokens, 64))
+    return scores, T === Float32 ? scores : CUDA.CuMatrix{T}(undef, tokens, min(tokens, 64))
+end
+
+function _cuda_roma_cudnn_sdpa!(out::CUDA.CuMatrix{Float16}, q::CUDA.CuMatrix{Float16},
+                                k::CUDA.CuMatrix{Float16}, v::CUDA.CuMatrix{Float16}; num_heads::Int, scale::Float32)
+    hd, nq, nk = _check_roma_sdpa_shapes(out, q, k, v, num_heads)
+    nq == 0 && return out
+    nk == 0 && return fill!(out, zero(Float16))
+    cuDNN.attention!(
+        reshape(out, hd, num_heads, nq, 1),
+        reshape(q, hd, num_heads, nq, 1),
+        reshape(k, hd, num_heads, nk, 1),
+        reshape(v, hd, num_heads, nk, 1);
+        scale,
+        deterministic=false,
+        math_mode=CUDA.DEFAULT_MATH,
+    )
+    return out
+end
+
 function cuda_roma_sdpa!(out::CUDA.CuMatrix{T}, q::CUDA.CuMatrix{T}, k::CUDA.CuMatrix{T}, v::CUDA.CuMatrix{T},
                           scores_scratch::CUDA.CuMatrix{Float32}, scores_t_scratch::CUDA.CuMatrix{T};
-                          num_heads::Int, scale::Float32, pedantic::Bool=true) where {T<:Union{Float32,Float16}}
+                          num_heads::Int, scale::Float32, pedantic::Bool=true, use_cudnn::Bool=false) where {T<:Union{Float32,Float16}}
+    use_cudnn && T === Float16 && return _cuda_roma_cudnn_sdpa!(out, q, k, v; num_heads, scale)
     hd, nq, nk = NeuralFeatures._check_sdpa(out, q, k, v, scores_scratch, num_heads)
     nq == 0 && return out
     nk == 0 && return fill!(out, zero(T))

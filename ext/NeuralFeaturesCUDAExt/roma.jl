@@ -362,6 +362,8 @@ mutable struct RoMaCUDAWorkspace{T<:Union{Float32,Float16}} <: NeuralFeatures.Ab
     ref_u1::RoMaRefinerScratchCUDA{T}
     cert16_saved::CUDA.CuArray{Float32,4}
     cert16_up::CUDA.CuArray{Float32,4}
+    dino_cudnn_attention::Bool
+    dec_cudnn_attention::Bool
     const in_use::Threads.Atomic{Bool}
 end
 
@@ -371,7 +373,8 @@ function roma_cuda_workspace(
     width_a::Int,
     height_b::Int = height_a,
     width_b::Int = width_a,
-    batch::Int = 1,
+    batch::Int = 1;
+    cudnn_attention::Bool = true,
 ) where {P<:NeuralFeatures.AbstractPrecision,T<:Union{Float32,Float16}}
     batch == 1 || throw(ArgumentError("RoMa batch > 1 is not yet enabled (got batch=$batch)"))
     (height_a > 0 && width_a > 0 && height_b > 0 && width_b > 0) ||
@@ -419,13 +422,21 @@ function roma_cuda_workspace(
     pyr_a_u = spec.upsample ? RoMaPyramidCUDA(wu, hu) : RoMaPyramidCUDA(0, 0)
     pyr_b_u = spec.upsample ? RoMaPyramidCUDA(wu, hu) : RoMaPyramidCUDA(0, 0)
 
-    dino_tile = min(ntok, 64)
-    dino_sdpa_scratch = CUDA.CuMatrix{Float32}(undef, ntok, dino_tile)
-    dino_sdpa_scratch_t = T === Float32 ? dino_sdpa_scratch : CUDA.CuMatrix{T}(undef, ntok, dino_tile)
+    dino_q = CUDA.CuMatrix{T}(undef, 1024, ntok)
+    dino_k = CUDA.CuMatrix{T}(undef, 1024, ntok)
+    dino_v = CUDA.CuMatrix{T}(undef, 1024, ntok)
+    dino_attn = CUDA.CuMatrix{T}(undef, 1024, ntok)
+    dino_cudnn_attention = cudnn_attention &&
+        _roma_cudnn_attention_supported(dino_attn, dino_q, dino_k, dino_v; num_heads = 16)
+    dino_sdpa_scratch, dino_sdpa_scratch_t = _roma_sdpa_scratch_cuda(T, dino_cudnn_attention ? 0 : ntok)
 
-    dec_tile = min(lp, 64)
-    dec_sdpa_scratch = CUDA.CuMatrix{Float32}(undef, lp, dec_tile)
-    dec_sdpa_scratch_t = T === Float32 ? dec_sdpa_scratch : CUDA.CuMatrix{T}(undef, lp, dec_tile)
+    dec_q = CUDA.CuMatrix{T}(undef, 1024, lp)
+    dec_k = CUDA.CuMatrix{T}(undef, 1024, lp)
+    dec_v = CUDA.CuMatrix{T}(undef, 1024, lp)
+    dec_attn = CUDA.CuMatrix{T}(undef, 1024, lp)
+    dec_cudnn_attention = cudnn_attention &&
+        _roma_cudnn_attention_supported(dec_attn, dec_q, dec_k, dec_v; num_heads = 8)
+    dec_sdpa_scratch, dec_sdpa_scratch_t = _roma_sdpa_scratch_cuda(T, dec_cudnn_attention ? 0 : lp)
 
     dec_tokens_f32 = CUDA.CuMatrix{Float32}(undef, 1024, lp)
     dec_tokens = T === Float32 ? dec_tokens_f32 : CUDA.CuMatrix{T}(undef, 1024, lp)
@@ -476,10 +487,10 @@ function roma_cuda_workspace(
         CUDA.CuArray{T,4}(undef, wp, hp, 1024, 1),
         CUDA.CuMatrix{T}(undef, 1024, ntok),
         CUDA.CuMatrix{T}(undef, 1024, ntok),
-        CUDA.CuMatrix{T}(undef, 1024, ntok),
-        CUDA.CuMatrix{T}(undef, 1024, ntok),
-        CUDA.CuMatrix{T}(undef, 1024, ntok),
-        CUDA.CuMatrix{T}(undef, 1024, ntok),
+        dino_q,
+        dino_k,
+        dino_v,
+        dino_attn,
         dino_sdpa_scratch,
         dino_sdpa_scratch_t,
         CUDA.CuMatrix{T}(undef, 4096, ntok),
@@ -496,10 +507,10 @@ function roma_cuda_workspace(
         dec_tokens_f32,
         dec_tokens,
         dec_ln,
-        CUDA.CuMatrix{T}(undef, 1024, lp),
-        CUDA.CuMatrix{T}(undef, 1024, lp),
-        CUDA.CuMatrix{T}(undef, 1024, lp),
-        CUDA.CuMatrix{T}(undef, 1024, lp),
+        dec_q,
+        dec_k,
+        dec_v,
+        dec_attn,
         dec_sdpa_scratch,
         dec_sdpa_scratch_t,
         CUDA.CuMatrix{T}(undef, 4096, lp),
@@ -516,6 +527,8 @@ function roma_cuda_workspace(
         ref_u1,
         CUDA.CuArray{Float32,4}(undef, wp, hp, 1, 1),
         CUDA.CuArray{Float32,4}(undef, wu, hu, 1, 1),
+        dino_cudnn_attention,
+        dec_cudnn_attention,
         Threads.Atomic{Bool}(false),
     )
     end
@@ -703,12 +716,13 @@ function _roma_transformer_block_cuda!(
     scale::Float32,
     eps::Float32,
     pedantic::Bool,
+    use_cudnn::Bool = false,
 ) where {T<:Union{Float32,Float16}}
     cuda_layernorm!(ln_buf, tokens, blk.norm1_w, blk.norm1_b; eps = eps)
     cuda_roma_linear!(q_buf, ln_buf, blk.q_w, blk.q_b; pedantic = pedantic)
     cuda_roma_linear!(k_buf, ln_buf, blk.k_w, blk.k_b; pedantic = pedantic)
     cuda_roma_linear!(v_buf, ln_buf, blk.v_w, blk.v_b; pedantic = pedantic)
-    cuda_roma_sdpa!(attn_buf, q_buf, k_buf, v_buf, sdpa_scratch, sdpa_scratch_t; num_heads = num_heads, scale = scale, pedantic = pedantic)
+    cuda_roma_sdpa!(attn_buf, q_buf, k_buf, v_buf, sdpa_scratch, sdpa_scratch_t; num_heads = num_heads, scale = scale, pedantic = pedantic, use_cudnn = use_cudnn)
     cuda_roma_linear!(ln_buf, attn_buf, blk.proj_w, blk.proj_b; pedantic = pedantic)
     cuda_roma_layerscale_add!(tokens, ln_buf, blk.ls1_gamma)
 
@@ -767,6 +781,7 @@ function _roma_dinov2_proj_cuda!(
             0.125f0,
             1.0f-6,
             ped,
+            ws.dino_cudnn_attention,
         )
     end
     cuda_layernorm!(ws.dino_ln, ws.dino_tokens, dino.norm_w, dino.norm_b; eps = 1.0f-6)
@@ -818,6 +833,7 @@ function _roma_transformer_decoder_cuda!(
             scale,
             1.0f-5,
             ped,
+            ws.dec_cudnn_attention,
         )
     end
     cuda_cast!(ws.dec_out_f32, ws.dec_tokens)
